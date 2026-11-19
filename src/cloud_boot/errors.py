@@ -57,11 +57,13 @@ class ErrorPhase(StrEnum):
 class ExitCode(IntEnum):
     """Process exit codes; the public contract scripts and CI rely on.
 
-    Codes 3-9 follow the order of a run, so a larger code means the run got further. Code 1 is
-    left unused so that a Python crash outside cloud-boot's own handling stays distinguishable.
-    Signal codes follow the shell convention of 128 plus the signal number.
+    Codes 3-7 follow the order of a run, so a larger code means the run got further. Codes 8
+    (timeout) and 9 (report) can happen at any stage. Code 1 is left unused so that a Python
+    crash outside cloud-boot's own handling stays distinguishable. Signal codes follow the shell
+    convention of 128 plus the signal number.
 
-    Only `SIGINT` is produced today (Ctrl-C, after normal cleanup). `SIGHUP` and `SIGTERM` are
+    Only `SIGINT` is produced today (Ctrl-C; once a run has started, cleanup and the report
+    still run first). `SIGHUP` and `SIGTERM` are
     reserved: their handlers do not exist yet, so those signals currently end the process
     without cleanup.
     """
@@ -96,9 +98,9 @@ class CloudBootError(Exception):
             programming error and raises `ValueError`.
         remediation: Optional next step for the user, printed as `HINT <remediation>`.
         context: Structured diagnostics for `report.json`. It is copied on construction and
-            exposed as a read-only `Mapping`, so code that catches the error cannot edit it. Keep
-            it to metadata such as paths, URLs, and return codes, plus bounded tails of command
-            output. Never put secrets here: it is written to disk unredacted.
+            typed as a read-only `Mapping`, so type-checked code cannot edit it. Keep it to
+            metadata such as paths, URLs, and return codes, plus bounded tails of command output.
+            Never put secrets here: it is written to disk unredacted.
         exit_code: Process exit code for this failure.
 
     The defaults all mean "internal", so an unclassified error is reported as a cloud-boot bug.

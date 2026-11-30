@@ -273,7 +273,9 @@ def run_cli(
     run_dir.mkdir(exist_ok=True)
     runners: list[LeakyRunner] = []
 
-    def factory(progress: Any, env: Mapping[str, str], redactor: Redactor) -> LeakyRunner:
+    def factory(
+        progress: Any, env: Mapping[str, str], redactor: Redactor, _retention: Any
+    ) -> LeakyRunner:
         runner = LeakyRunner(progress, env, redactor)
         runner.run_dir = run_dir
         runners.append(runner)

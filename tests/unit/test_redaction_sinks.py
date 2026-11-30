@@ -17,7 +17,7 @@ from typing import Any, cast
 
 import pytest
 
-from cloud_boot.artifacts import EVENTS_FILENAME, ArtifactError, RunWorkspace
+from cloud_boot.artifacts import EVENTS_FILENAME, ArtifactError, RetentionPolicy, RunWorkspace
 from cloud_boot.cli import _production_runner
 from cloud_boot.coordinator import RunCoordinator, _RunState, production_dependencies
 from cloud_boot.process import CommandRunner, CommandSpec, StreamSinks
@@ -272,7 +272,9 @@ def test_production_wiring_shares_the_cli_redactor(tmp_path: Path, redactor: Red
 def test_cli_production_runner_forwards_its_redactor(tmp_path: Path, redactor: Redactor) -> None:
     environ = {"XDG_CACHE_HOME": str(tmp_path / "c"), "XDG_STATE_HOME": str(tmp_path / "s")}
 
-    coordinator: Any = _production_runner(lambda _phase, _message: None, environ, redactor)
+    coordinator: Any = _production_runner(
+        lambda _phase, _message: None, environ, redactor, RetentionPolicy()
+    )
 
     assert coordinator._deps.create_workspace()._redactor is redactor
 

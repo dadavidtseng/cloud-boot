@@ -17,6 +17,10 @@ contract.
 Every line written to stdout, stderr, or `tool.log` first passes through one run-scoped
 `Redactor`, which holds every `CLOUD_BOOT_SECRET_*` value from the environment. Debug mode never
 turns redaction off.
+
+Seed media, overlays, and raw binaries are removed when a run ends. `--retain-sensitive-artifacts`
+keeps them, with a warning, and is refused when the `CI` environment variable is set; adding
+`--cleanup` keeps them only if the run does not pass.
 """
 
 # ----------------------------------------------------------------------------------------------------
@@ -32,6 +36,7 @@ from pathlib import Path
 from typing import NoReturn, Protocol, TextIO
 
 from . import __version__
+from .artifacts import RetentionPolicy
 from .coordinator import (
     RunCoordinator,
     RunResult,
@@ -68,8 +73,11 @@ class Runner(Protocol):
 
 
 # Builds the runner for one invocation. The redactor is the run's only one, and the runner hands
-# it to its process and artifact sinks.
-type RunnerFactory = Callable[[Progress, Mapping[str, str], Redactor], Runner]
+# it to its process and artifact sinks; the policy decides what happens to sensitive artifacts.
+type RunnerFactory = Callable[[Progress, Mapping[str, str], Redactor, RetentionPolicy], Runner]
+
+# Values of `CI` that do not mean "running in CI".
+_NOT_CI = frozenset({"", "0", "false", "no"})
 
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
 _TOOL_LOG = "tool.log"
@@ -260,6 +268,16 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
         help=f"add debug records and write them all to {_TOOL_LOG} in the run directory",
     )
     run.add_argument(
+        "--retain-sensitive-artifacts",
+        action="store_true",
+        help="keep seed media, overlays, and raw binaries in the run directory; refused in CI",
+    )
+    run.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="with --retain-sensitive-artifacts, keep them only if the run does not pass",
+    )
+    run.add_argument(
         "--log-format",
         choices=("text", "json"),
         default="text",
@@ -269,7 +287,9 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
 
 
 # ----------------------------------------------------------------------------------------------------
-def _production_runner(progress: Progress, environ: Mapping[str, str], redactor: Redactor) -> Runner:
+def _production_runner(
+    progress: Progress, environ: Mapping[str, str], redactor: Redactor, retention: RetentionPolicy
+) -> Runner:
     """Build the real coordinator, with directories taken from the XDG environment.
 
     The CLI's redactor is the run's only one: it also guards every process sink and artifact.
@@ -279,7 +299,13 @@ def _production_runner(progress: Progress, environ: Mapping[str, str], redactor:
         artifact_root=default_artifact_root(environ),
         redactor=redactor,
     )
-    return RunCoordinator(dependencies, progress=progress)
+    return RunCoordinator(dependencies, progress=progress, retention=retention)
+
+
+# ----------------------------------------------------------------------------------------------------
+def _is_ci(environ: Mapping[str, str]) -> bool:
+    """Whether the `CI` variable says this is a CI job, as most CI systems set it to `true`."""
+    return environ.get("CI", "").strip().lower() not in _NOT_CI
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -296,7 +322,8 @@ def main(
 
     The run's redactor is built first, from the `CLOUD_BOOT_SECRET_*` variables, so that even
     usage errors are redacted. A rejected secret does not stop `--help` or `--version`, but it
-    stops `run` with the validation exit code before the scenario is read.
+    stops `run` with the validation exit code before the scenario is read, as does
+    `--retain-sensitive-artifacts` in CI.
     """
     environment = environ if environ is not None else os.environ
     redactor = Redactor()
@@ -321,6 +348,25 @@ def main(
         for error in rejected:
             console.failure(error)
         return int(ExitCode.VALIDATION)
+    retention = RetentionPolicy(
+        retain_sensitive=args.retain_sensitive_artifacts, cleanup_on_success=args.cleanup
+    )
+    if retention.retain_sensitive:
+        if _is_ci(environment):
+            # Kept seed media and overlays could hold secrets, and CI uploads run directories.
+            console.log(
+                "ERROR",
+                ErrorPhase.VALIDATION,
+                "--retain-sensitive-artifacts is not allowed in CI (the CI variable is set)",
+            )
+            return int(ExitCode.VALIDATION)
+        when = " if the run does not pass" if retention.cleanup_on_success else ""
+        console.log(
+            "WARNING",
+            "retention",
+            f"keeping seed media, overlays, and raw binaries in the run directory{when}; "
+            "they may contain secrets",
+        )
     secret_names = sorted(name for name in environment if name.startswith(SECRET_ENV_PREFIX))
     console.debug(
         "cli",
@@ -328,7 +374,7 @@ def main(
     )
     console.debug("cli", f"redacting secrets from: {', '.join(secret_names) or 'none'}")
     try:
-        return _run(args.scenario, out, console, environment, redactor, runner_factory)
+        return _run(args.scenario, out, console, environment, redactor, retention, runner_factory)
     except KeyboardInterrupt:
         # Interrupted outside a run, such as while loading the scenario or checking the host.
         console.log("ERROR", ErrorPhase.INTERRUPT, "interrupted")
@@ -345,6 +391,7 @@ def _run(
     console: _Console,
     environ: Mapping[str, str],
     redactor: Redactor,
+    retention: RetentionPolicy,
     runner_factory: RunnerFactory,
 ) -> int:
     """Load and run one scenario, write its summary to stderr, and return its exit code."""
@@ -355,7 +402,7 @@ def _run(
         return int(ExitCode.VALIDATION)
     console.debug("scenario", f"loaded {loaded.source_path} (sha256 {loaded.source_sha256})")
 
-    result = runner_factory(console.info, environ, redactor).run(loaded)
+    result = runner_factory(console.info, environ, redactor, retention).run(loaded)
     for assertion in result.assertions:
         if assertion.status != "passed":
             console.log(

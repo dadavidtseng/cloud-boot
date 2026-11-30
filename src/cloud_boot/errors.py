@@ -28,18 +28,24 @@ class ErrorPhase(StrEnum):
     """Where in a run a failure happened.
 
     `ErrorPhase` tells a reader where to look; it does not choose the exit code. The two are
-    independent on purpose. A timeout can happen in any phase but always exits with
-    `ExitCode.TIMEOUT`. A `PROCESS` failure exits with `HOST_UNAVAILABLE` when a command cannot
-    start, or `TIMEOUT` when it runs out of time.
-
-    Some members have a special meaning. `INTERRUPT` marks a run the user stopped. `INTERNAL`
-    marks a cloud-boot bug and is the default for an unclassified error. A failed assertion is a
-    run outcome, not an error, so `ASSERTION` marks only a run that ran out of time while
-    assertions were being checked. Scenario validation fails before any run exists; the CLI
-    reports it directly, labelled `VALIDATION`.
+    independent on purpose: a timeout can happen in any phase but always exits with
+    `ExitCode.TIMEOUT`, and a `PROCESS` failure exits with `HOST_UNAVAILABLE` or `TIMEOUT`.
 
     Values appear in `report.json` and on stderr as `ERROR <phase>: ...`, so renaming one is a
     breaking change to the report schema.
+
+    Attributes:
+        VALIDATION: The scenario is invalid. The CLI reports it before any run exists.
+        HOST: A required host command or KVM access is missing.
+        PROCESS: A host command could not start, or ran out of time.
+        PREPARATION: The image, run key, seed media, or overlay could not be prepared.
+        VM: QEMU failed, or the run ran out of time while the guest was booting.
+        SSH: The guest could not be reached or controlled over SSH.
+        ASSERTION: The run ran out of time while assertions were checked. A failed assertion
+            is an outcome, not an error.
+        ARTIFACT: Evidence or the report could not be written on the host.
+        INTERRUPT: The user stopped the run.
+        INTERNAL: A cloud-boot bug; the default for an unclassified error.
     """
 
     VALIDATION = "validation"
@@ -58,15 +64,27 @@ class ErrorPhase(StrEnum):
 class ExitCode(IntEnum):
     """Process exit codes; the public contract scripts and CI rely on.
 
-    Codes 3-7 follow the order of a run, so a larger code means the run got further. Codes 8
-    (timeout) and 9 (report) can happen at any stage. Code 1 is left unused so that a Python
-    crash outside cloud-boot's own handling stays distinguishable. Signal codes follow the shell
-    convention of 128 plus the signal number.
+    Codes 3-7 follow the order of a run, so a larger code means the run got further. Codes 8 and
+    9 can happen at any stage. Code 1 is left unused so that a Python crash outside cloud-boot's
+    own handling stays distinguishable. Signal codes follow the shell convention of 128 plus the
+    signal number.
 
-    Only `SIGINT` is produced today (Ctrl-C; once a run has started, cleanup and the report
-    still run first). `SIGHUP` and `SIGTERM` are
-    reserved: their handlers do not exist yet, so those signals currently end the process
-    without cleanup.
+    Attributes:
+        SUCCESS: Every required assertion passed.
+        VALIDATION: The command line or the scenario is invalid.
+        HOST_UNAVAILABLE: A required host command or `/dev/kvm` access is missing, or a host
+            command cannot start.
+        PREPARATION: The image, run key, seed media, or overlay could not be prepared.
+        VM: QEMU failed to start.
+        SSH: The guest could not be reached or controlled over SSH.
+        ASSERTION: A required assertion failed or was blocked.
+        TIMEOUT: The run's time limit, or a command's deadline, ran out.
+        REPORT: Evidence or the report could not be written.
+        INTERNAL: An unexpected cloud-boot bug.
+        SIGHUP: Reserved; no handler exists yet, so SIGHUP ends the process without cleanup.
+        SIGINT: Interrupted with Ctrl-C. Once a run has started, cleanup and the report still
+            run first.
+        SIGTERM: Reserved; no handler exists yet, so SIGTERM ends the process without cleanup.
     """
 
     SUCCESS = 0

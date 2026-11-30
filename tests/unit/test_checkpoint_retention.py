@@ -411,8 +411,8 @@ def cli(tmp_path: Path, *flags: str, environ: Mapping[str, str]) -> tuple[int, s
     scenario.write_text(SCENARIO)
     received: list[Any] = []
 
-    def factory(_progress: Any, _environ: Any, _redactor: Any, retention: Any) -> Any:
-        received.append(retention)
+    def factory(_progress: Any, _environ: Any, context: Any) -> Any:
+        received.append(context.retention)
         raise KeyboardInterrupt  # Stop before any host work; only the policy matters here.
 
     stderr = io.StringIO()

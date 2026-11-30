@@ -22,7 +22,7 @@ from urllib.parse import quote, quote_plus
 import pytest
 
 from cloud_boot.assertions import AssertionResult
-from cloud_boot.cli import main
+from cloud_boot.cli import RunContext, main
 from cloud_boot.coordinator import RunResult
 from cloud_boot.errors import CloudBootError, ErrorPhase, ExitCode
 from cloud_boot.redact import (
@@ -273,10 +273,8 @@ def run_cli(
     run_dir.mkdir(exist_ok=True)
     runners: list[LeakyRunner] = []
 
-    def factory(
-        progress: Any, env: Mapping[str, str], redactor: Redactor, _retention: Any
-    ) -> LeakyRunner:
-        runner = LeakyRunner(progress, env, redactor)
+    def factory(progress: Any, env: Mapping[str, str], context: RunContext) -> LeakyRunner:
+        runner = LeakyRunner(progress, env, context.redactor)
         runner.run_dir = run_dir
         runners.append(runner)
         return runner

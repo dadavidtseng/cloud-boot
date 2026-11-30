@@ -21,18 +21,28 @@ turns redaction off.
 Seed media, overlays, and raw binaries are removed when a run ends. `--retain-sensitive-artifacts`
 keeps them, with a warning, and is refused when the `CI` environment variable is set; adding
 `--cleanup` keeps them only if the run does not pass.
+
+During a run, SIGINT, SIGTERM, and SIGHUP are recorded rather than raised: the run stops at its
+next wait or step, cleans up, writes its report, and exits 130, 143, or 129. A second signal
+skips the guest shutdown and stops QEMU at once. If stdout or stderr is closed, output stops
+but the run still cleans up.
 """
 
 # ----------------------------------------------------------------------------------------------------
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import signal
 import sys
+import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import FrameType
 from typing import NoReturn, Protocol, TextIO
 
 from . import __version__
@@ -45,11 +55,12 @@ from .coordinator import (
     production_dependencies,
 )
 from .errors import CloudBootError, ErrorPhase, ExitCode
+from .process import CancellationToken
 from .redact import SECRET_ENV_PREFIX, Redactor
 from .scenario import LoadedScenario, ScenarioValidationError, load_scenario
 
 # ----------------------------------------------------------------------------------------------------
-__all__ = ["build_parser", "main"]
+__all__ = ["RunContext", "build_parser", "main"]
 
 type Progress = Callable[[str, str], None]
 
@@ -72,9 +83,29 @@ class Runner(Protocol):
         ...
 
 
-# Builds the runner for one invocation. The redactor is the run's only one, and the runner hands
-# it to its process and artifact sinks; the policy decides what happens to sensitive artifacts.
-type RunnerFactory = Callable[[Progress, Mapping[str, str], Redactor, RetentionPolicy], Runner]
+# ----------------------------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class RunContext:
+    """The run-wide objects the CLI creates once per invocation and hands to the runner.
+
+    Attributes:
+        redactor: The run's only redactor; the runner passes it to its process and artifact
+            sinks.
+        retention: What happens to sensitive artifacts when the run ends.
+        cancellation: Records termination signals; the runner passes it to every wait.
+    """
+
+    redactor: Redactor
+    retention: RetentionPolicy = field(default_factory=RetentionPolicy)
+    cancellation: CancellationToken = field(default_factory=CancellationToken)
+
+
+# Builds the runner for one invocation from its progress callback, environment, and context.
+type RunnerFactory = Callable[[Progress, Mapping[str, str], RunContext], Runner]
+
+# Signals that stop a run in order. SIGPIPE is deliberately absent: Python ignores it, so a
+# closed pipe raises an error that presentation handles instead of killing cloud-boot.
+_STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 # Values of `CI` that do not mean "running in CI".
 _NOT_CI = frozenset({"", "0", "false", "no"})
@@ -313,19 +344,56 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
 
 
 # ----------------------------------------------------------------------------------------------------
-def _production_runner(
-    progress: Progress, environ: Mapping[str, str], redactor: Redactor, retention: RetentionPolicy
-) -> Runner:
+def _production_runner(progress: Progress, environ: Mapping[str, str], context: RunContext) -> Runner:
     """Build the real coordinator, with directories taken from the XDG environment.
 
-    The CLI's redactor is the run's only one: it also guards every process sink and artifact.
+    The context's redactor and cancellation token are the run's only ones: the coordinator
+    shares them with every process sink, artifact writer, and wait.
     """
     dependencies = production_dependencies(
         cache_dir=default_cache_dir(environ),
         artifact_root=default_artifact_root(environ),
-        redactor=redactor,
+        redactor=context.redactor,
+        cancellation=context.cancellation,
     )
-    return RunCoordinator(dependencies, progress=progress, retention=retention)
+    return RunCoordinator(
+        dependencies,
+        progress=progress,
+        retention=context.retention,
+        cancellation=context.cancellation,
+    )
+
+
+# ----------------------------------------------------------------------------------------------------
+@contextlib.contextmanager
+def _signals_recorded_in(token: CancellationToken) -> Iterator[None]:
+    """Record SIGINT, SIGTERM, and SIGHUP in `token` while the run executes, then restore.
+
+    The handler only appends the signal to the token; the run notices it at its next wait or
+    step, cleans up, and ends with exit code 128 plus the first signal's number. A SIGHUP the
+    parent process set to be ignored, as `nohup` does, stays ignored. Handlers can only be
+    installed from the main thread; anywhere else, nothing changes.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def record(signum: int, _frame: FrameType | None) -> None:
+        token.request(signum)  # State only: no I/O, no locks, no subprocesses.
+
+    previous: dict[signal.Signals, object] = {}
+    try:
+        for stop_signal in _STOP_SIGNALS:
+            current = signal.getsignal(stop_signal)
+            if stop_signal == signal.SIGHUP and current == signal.SIG_IGN:
+                continue
+            previous[stop_signal] = current
+            signal.signal(stop_signal, record)
+        yield
+    finally:
+        for stop_signal, handler in previous.items():
+            # `None` means a handler installed outside Python; the default is the closest match.
+            signal.signal(stop_signal, signal.SIG_DFL if handler is None else handler)  # type: ignore[arg-type]
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -400,7 +468,8 @@ def main(
     )
     console.debug("cli", f"redacting secrets from: {', '.join(secret_names) or 'none'}")
     try:
-        return _run(args.scenario, out, console, environment, redactor, retention, runner_factory)
+        context = RunContext(redactor, retention)
+        return _run(args.scenario, out, console, environment, context, runner_factory)
     except KeyboardInterrupt:
         # Interrupted outside a run, such as while loading the scenario or checking the host.
         console.log("ERROR", ErrorPhase.INTERRUPT, "interrupted")
@@ -416,11 +485,14 @@ def _run(
     out: _TextSink,
     console: _Console,
     environ: Mapping[str, str],
-    redactor: Redactor,
-    retention: RetentionPolicy,
+    context: RunContext,
     runner_factory: RunnerFactory,
 ) -> int:
-    """Load and run one scenario, write its summary to stderr, and return its exit code."""
+    """Load and run one scenario, write its summary to stderr, and return its exit code.
+
+    Termination signals are recorded, not raised, from just before the runner is built until
+    it returns, so the run always reaches its cleanup and final report.
+    """
     try:
         loaded = load_scenario(scenario, environ)
     except ScenarioValidationError as e:
@@ -428,7 +500,8 @@ def _run(
         return int(ExitCode.VALIDATION)
     console.debug("scenario", f"loaded {loaded.source_path} (sha256 {loaded.source_sha256})")
 
-    result = runner_factory(console.info, environ, redactor, retention).run(loaded)
+    with _signals_recorded_in(context.cancellation):
+        result = runner_factory(console.info, environ, context).run(loaded)
     for assertion in result.assertions:
         if assertion.status != "passed":
             console.log(

@@ -628,9 +628,7 @@ def test_cli_prints_only_the_run_directory_on_stdout(tmp_path: Path) -> None:
     )
 
     class FakeRunner:
-        def __init__(
-            self, progress: Any, environ: Mapping[str, str], _redactor: Any, _retention: Any
-        ) -> None:
+        def __init__(self, progress: Any, environ: Mapping[str, str], _context: Any) -> None:
             self.progress = progress
 
         def run(self, loaded: LoadedScenario) -> RunResult:
@@ -652,7 +650,7 @@ def test_cli_prints_the_failure_and_its_remediation(tmp_path: Path) -> None:
     scenario_file.write_text(SCENARIO)
     failure = HostUnavailableError("no read/write access to /dev/kvm")
 
-    def factory(_progress: Any, _environ: Mapping[str, str], _redactor: Any, _retention: Any) -> Any:
+    def factory(_progress: Any, _environ: Mapping[str, str], _context: Any) -> Any:
         class Runner:
             def run(self, loaded: LoadedScenario) -> RunResult:
                 return RunResult(3, "error", None, None, failure)
@@ -673,7 +671,7 @@ def test_cli_runs_the_coordinator_end_to_end_with_fake_ports(
 
     code, stdout, stderr = run_cli(
         ["run", str(scenario.source_path)],
-        runner_factory=lambda progress, _environ, _redactor, _retention: RunCoordinator(
+        runner_factory=lambda progress, _environ, _context: RunCoordinator(
             harness.dependencies(), progress=progress
         ),
     )
@@ -689,7 +687,7 @@ def test_cli_unexpected_error_is_exit_10(tmp_path: Path) -> None:
     scenario_file = tmp_path / "basic-boot.yaml"
     scenario_file.write_text(SCENARIO)
 
-    def broken(_progress: Any, _environ: Mapping[str, str], _redactor: Any, _retention: Any) -> Any:
+    def broken(_progress: Any, _environ: Mapping[str, str], _context: Any) -> Any:
         raise RuntimeError("wiring bug")
 
     code, _, stderr = run_cli(["run", str(scenario_file)], runner_factory=broken)
@@ -702,9 +700,7 @@ def test_cli_interrupt_outside_a_run_is_exit_130(tmp_path: Path) -> None:
     scenario_file = tmp_path / "basic-boot.yaml"
     scenario_file.write_text(SCENARIO)
 
-    def interrupted(
-        _progress: Any, _environ: Mapping[str, str], _redactor: Any, _retention: Any
-    ) -> Any:
+    def interrupted(_progress: Any, _environ: Mapping[str, str], _context: Any) -> Any:
         # For example, Ctrl-C while the host is checked, before the run handles interrupts.
         raise KeyboardInterrupt
 

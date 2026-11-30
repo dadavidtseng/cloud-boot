@@ -23,6 +23,12 @@ reference is for contributors and includes private members.
 .. automodule:: cloud_boot.redact
 ```
 
+## Host preflight
+
+```{eval-rst}
+.. automodule:: cloud_boot.preflight
+```
+
 ## Scenario model
 
 ```{eval-rst}

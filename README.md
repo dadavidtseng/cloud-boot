@@ -52,7 +52,7 @@ uv run cloud-boot run scenarios/basic-boot.yaml
 Progress goes to stderr. A passing run with a cached image takes about 20-30 seconds:
 
 ```text
-INFO preflight: checking host commands and KVM access
+INFO preflight: checking host capabilities
 INFO workspace: writing evidence to /home/you/.local/state/cloud-boot/runs/<run-id>
 INFO image: resolving noble amd64
 INFO prepare: creating the run key, seed media, and overlay

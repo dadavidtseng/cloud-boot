@@ -2,12 +2,16 @@
 # cli.py
 # ----------------------------------------------------------------------------------------------------
 
-"""Command-line entry point. Milestone 0 offers only `cloud-boot run <scenario>`.
+"""Command-line entry point: `cloud-boot doctor` and `cloud-boot run <scenario>`.
 
-stdout carries only the run directory's path, so scripts can capture it; everything else goes
-to stderr, one record per line: `INFO <phase>: …` for progress, `FAIL`/`WARN <id> (<status>): …`
-for required and optional assertions that did not pass, then `ERROR <phase>: …` and `HINT …` for
-the failure that ended the run. The return value is the process exit code.
+`doctor` prints every host capability check on stdout and exits 0 or 3.
+
+For `run`, stdout carries only the run directory's path, so scripts can capture it; everything
+else goes to stderr, one record per line: `INFO <phase>: …` for progress, `FAIL`/`WARN <id>
+(<status>): …` for required and optional assertions that did not pass, then `ERROR <phase>: …`
+and `HINT …` for the failure that ended the run. The return value is the process exit code.
+With `--skip-unavailable-host`, a host that lacks only KVM gets `SKIP host: …` and exit 77
+instead of exit 3; nothing runs, so stdout stays empty.
 
 `--quiet` keeps only warnings and errors, `--verbose` adds elapsed times, and `--debug` adds
 `DEBUG` records and writes every record to `tool.log` in the run directory. `--log-format json`
@@ -55,6 +59,7 @@ from .coordinator import (
     production_dependencies,
 )
 from .errors import CloudBootError, ErrorPhase, ExitCode
+from .preflight import CheckResult, CheckStatus, check_host
 from .process import CancellationToken
 from .redact import SECRET_ENV_PREFIX, Redactor
 from .scenario import LoadedScenario, ScenarioValidationError, load_scenario
@@ -102,6 +107,14 @@ class RunContext:
 
 # Builds the runner for one invocation from its progress callback, environment, and context.
 type RunnerFactory = Callable[[Progress, Mapping[str, str], RunContext], Runner]
+# Runs every host capability check for `doctor`, given the environment.
+type HostChecks = Callable[[Mapping[str, str]], Sequence[CheckResult]]
+
+_STATUS_LABELS = {
+    CheckStatus.PASSED: "PASS",
+    CheckStatus.FAILED: "FAIL",
+    CheckStatus.NOT_CHECKED: "----",
+}
 
 # Signals that stop a run in order. SIGPIPE is deliberately absent: Python ignores it, so a
 # closed pipe raises an error that presentation handles instead of killing cloud-boot.
@@ -304,7 +317,7 @@ class _Console:
 
 # ----------------------------------------------------------------------------------------------------
 def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentParser:
-    """Build the Milestone 0 parser: `run <scenario>` with logging options, `--help`, `--version`."""
+    """Build the parser: `doctor`, `run <scenario>` with its options, `--help`, and `--version`."""
     parser = _Parser(
         prog="cloud-boot",
         description="Boot an Ubuntu cloud image with QEMU/KVM and verify cloud-init behavior.",
@@ -313,6 +326,22 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
     )
     parser.add_argument("--version", action="version", version=f"cloud-boot {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    doctor = commands.add_parser(
+        "doctor",
+        help="check that this host can run scenarios",
+        description=(
+            "Check every host capability a run needs and print each result on stdout. "
+            "Exits 0 when all pass and 3 otherwise; nothing on the host is changed."
+        ),
+        stdout=stdout,
+        stderr=stderr,
+    )
+    doctor.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="text lines, or one JSON document (default: text)",
+    )
     run = commands.add_parser(
         "run",
         help="run one scenario and write a report",
@@ -321,6 +350,14 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
         stderr=stderr,
     )
     run.add_argument("scenario", help="path to the scenario YAML file")
+    run.add_argument(
+        "--skip-unavailable-host",
+        action="store_true",
+        help=(
+            f"exit {int(ExitCode.SKIPPED)} (skipped) instead of {int(ExitCode.HOST_UNAVAILABLE)} "
+            "when the only missing host capability is KVM, for CI runners without it"
+        ),
+    )
     verbosity = run.add_mutually_exclusive_group()
     verbosity.add_argument("--quiet", action="store_true", help="show only warnings and errors")
     verbosity.add_argument("--verbose", action="store_true", help="add elapsed times")
@@ -378,6 +415,7 @@ def main(
     environ: Mapping[str, str] | None = None,
     runner_factory: RunnerFactory = _production_runner,
     monotonic: Callable[[], float] = time.monotonic,
+    host_checks: HostChecks | None = None,
 ) -> int:
     """Parse arguments, run the command, and return the process exit code.
 
@@ -395,6 +433,9 @@ def main(
         args = build_parser(stdout=out, stderr=err).parse_args(argv)
     except _ParserExit as e:
         return e.status
+    if args.command == "doctor":
+        checks = (host_checks or _production_host_checks)(environment)
+        return _doctor(args.format, out, checks)
 
     console = _Console(
         err,
@@ -436,7 +477,15 @@ def main(
     console.debug("cli", f"redacting secrets from: {', '.join(secret_names) or 'none'}")
     try:
         context = RunContext(redactor, retention)
-        return _run(args.scenario, out, console, environment, context, runner_factory)
+        return _run(
+            args.scenario,
+            out,
+            console,
+            environment,
+            context,
+            runner_factory,
+            skip_unavailable_host=args.skip_unavailable_host,
+        )
     except KeyboardInterrupt:
         # Interrupted outside a run, such as while loading the scenario or checking the host.
         console.log("ERROR", ErrorPhase.INTERRUPT, "interrupted")
@@ -460,6 +509,7 @@ def _run(
     environ: Mapping[str, str],
     context: RunContext,
     runner_factory: RunnerFactory,
+    skip_unavailable_host: bool = False,
 ) -> int:
     """Load and run one scenario, write its summary to stderr, and return its exit code.
 
@@ -487,6 +537,9 @@ def _run(
                 required=assertion.required,
             )
     if result.failure is not None:
+        skipped = _skipped(result.failure, console, skip_unavailable_host)
+        if skipped is not None:
+            return skipped
         console.failure(result.failure)
     if result.run_dir is not None:
         if console.kept_lines:
@@ -525,6 +578,70 @@ def _signals_recorded_in(token: CancellationToken) -> Iterator[None]:
         for stop_signal, handler in previous.items():
             # `None` means a handler installed outside Python; the default is the closest match.
             signal.signal(stop_signal, signal.SIG_DFL if handler is None else handler)  # type: ignore[arg-type]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _skipped(failure: CloudBootError, console: _Console, skip_unavailable_host: bool) -> int | None:
+    """Report a preflight failure as skipped when policy allows; return the exit code, or `None`.
+
+    Only a host whose every failed check is about KVM may be skipped, and only with
+    `--skip-unavailable-host`; a skip is reported as `SKIP`, never as a pass.
+    """
+    if not skip_unavailable_host or failure.code != "host-unavailable":
+        return None
+    if failure.context.get("skippable") is not True:
+        console.log(
+            "INFO",
+            ErrorPhase.HOST,
+            "not skipped: --skip-unavailable-host covers only missing KVM, and other host "
+            "capabilities are missing",
+        )
+        return None
+    console.log(
+        "WARNING",
+        ErrorPhase.HOST,
+        f"run skipped, KVM is unavailable: {failure.message}",
+        label="SKIP",
+        skipped=True,
+        failed_checks=failure.context.get("failed_checks"),
+        exit_code=int(ExitCode.SKIPPED),
+    )
+    return int(ExitCode.SKIPPED)
+
+
+# ----------------------------------------------------------------------------------------------------
+def _production_host_checks(environ: Mapping[str, str]) -> Sequence[CheckResult]:
+    """Check this host against the cache and artifact directories a run would use."""
+    return check_host(
+        cache_dir=default_cache_dir(environ), artifact_root=default_artifact_root(environ)
+    )
+
+
+# ----------------------------------------------------------------------------------------------------
+def _doctor(output_format: str, out: _TextSink, checks: Sequence[CheckResult]) -> int:
+    """Print every check on stdout; return 0 if none failed, else the host-unavailable code.
+
+    Checks that could not run because another failed are shown as `----`, never as passed.
+    """
+    failed = [check for check in checks if check.status == CheckStatus.FAILED]
+    code = int(ExitCode.HOST_UNAVAILABLE) if failed else int(ExitCode.SUCCESS)
+    if output_format == "json":
+        document = {
+            "ok": not failed,
+            "exit_code": code,
+            "skippable": bool(failed) and all(check.kvm for check in failed),
+            "checks": [check.as_dict() for check in checks],
+        }
+        out.write(json.dumps(document, indent=2) + "\n")
+        return code
+    width = max((len(check.name) for check in checks), default=0)
+    for check in checks:
+        out.write(f"{_STATUS_LABELS[check.status]}  {check.name:<{width}}  {check.detail}\n")
+        if check.status == CheckStatus.FAILED and check.remediation:
+            out.write(f"      {'':<{width}}  hint: {check.remediation}\n")
+    summary = f"{len(failed)} of {len(checks)} checks failed" if failed else "all checks passed"
+    out.write(f"{summary}\n")
+    return code
 
 
 # ----------------------------------------------------------------------------------------------------

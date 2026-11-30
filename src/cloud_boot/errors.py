@@ -36,7 +36,7 @@ class ErrorPhase(StrEnum):
 
     Attributes:
         VALIDATION: The scenario is invalid. The CLI reports it before any run exists.
-        HOST: A required host command or KVM access is missing.
+        HOST: A required host capability is missing; `cloud-boot doctor` lists which.
         PROCESS: A host command could not start, or ran out of time.
         PREPARATION: The image, run key, seed media, or overlay could not be prepared.
         VM: QEMU failed, or the run ran out of time while the guest was booting.
@@ -66,14 +66,15 @@ class ExitCode(IntEnum):
 
     Codes 3-7 follow the order of a run, so a larger code means the run got further. Codes 8 and
     9 can happen at any stage. Code 1 is left unused so that a Python crash outside cloud-boot's
-    own handling stays distinguishable. Signal codes follow the shell convention of 128 plus the
-    signal number.
+    own handling stays distinguishable. Code 77 marks a skipped run, following the Automake and
+    Meson test convention, so it never reads as success. Signal codes follow the shell
+    convention of 128 plus the signal number.
 
     Attributes:
         SUCCESS: Every required assertion passed.
         VALIDATION: The command line or the scenario is invalid.
-        HOST_UNAVAILABLE: A required host command or `/dev/kvm` access is missing, or a host
-            command cannot start.
+        HOST_UNAVAILABLE: A required host capability is missing (`cloud-boot doctor` lists
+            which), or a host command cannot start.
         PREPARATION: The image, run key, seed media, or overlay could not be prepared.
         VM: QEMU failed to start.
         SSH: The guest could not be reached or controlled over SSH.
@@ -81,6 +82,8 @@ class ExitCode(IntEnum):
         TIMEOUT: The run's time limit, or a command's deadline, ran out.
         REPORT: Evidence or the report could not be written.
         INTERNAL: An unexpected cloud-boot bug.
+        SKIPPED: The host lacks KVM and `--skip-unavailable-host` was given, so the run did not
+            execute. Never a pass.
         SIGHUP: Stopped by SIGHUP. During a run, cleanup and the report still run first.
         SIGINT: Interrupted with Ctrl-C. Once a run has started, cleanup and the report still
             run first.
@@ -97,6 +100,7 @@ class ExitCode(IntEnum):
     TIMEOUT = 8
     REPORT = 9
     INTERNAL = 10
+    SKIPPED = 77
     SIGHUP = 129
     SIGINT = 130
     SIGTERM = 143

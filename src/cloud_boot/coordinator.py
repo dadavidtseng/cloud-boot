@@ -16,8 +16,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
-import os
-import shutil
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -31,6 +29,7 @@ from .assertions import AssertionResult, all_required_passed, block_all, run_ass
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import ImageStore, VerifiedImage
 from .models import BootPlan, ImageSpec
+from .preflight import HostUnavailableError, check_host, require_host
 from .process import (
     CancellationToken,
     CancelledError,
@@ -70,7 +69,6 @@ from .vm import (
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
-    "REQUIRED_TOOLS",
     "GuestSession",
     "HostUnavailableError",
     "ImageResolver",
@@ -81,15 +79,12 @@ __all__ = [
     "RunTimeoutError",
     "UnexpectedRunError",
     "VmBackend",
-    "check_host",
     "default_artifact_root",
     "default_cache_dir",
     "production_dependencies",
 ]
 
 # ----------------------------------------------------------------------------------------------------
-REQUIRED_TOOLS = ("qemu-system-x86_64", "qemu-img", "ssh", "ssh-keygen")
-KVM_DEVICE = Path("/dev/kvm")
 # Fixed budgets outside the scenario timeout, so cleanup still runs after the run times out. The
 # image download has its own budget in ImageStore.
 PREPARATION_TIMEOUT_SECONDS = 60.0  # Each of the run key and the overlay.
@@ -111,25 +106,6 @@ COLLECTED_LOGS = (
 
 type Progress = Callable[[str, str], None]
 type WallClock = Callable[[], datetime]
-
-
-# ----------------------------------------------------------------------------------------------------
-class HostUnavailableError(CloudBootError):
-    """A required host command or KVM access is missing."""
-
-    def __init__(self, message: str, *, context: Mapping[str, object] | None = None) -> None:
-        super().__init__(
-            message,
-            code="host-unavailable",
-            phase=ErrorPhase.HOST,
-            remediation=(
-                "Install qemu-system-x86, qemu-utils, and openssh-client, and give your user "
-                "read/write access to /dev/kvm (for example, add it to the kvm group and log in "
-                "again)."
-            ),
-            context=context,
-            exit_code=ExitCode.HOST_UNAVAILABLE,
-        )
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -325,35 +301,6 @@ class _DeadlineSession:
 
 
 # ----------------------------------------------------------------------------------------------------
-def check_host(
-    *,
-    which: Callable[[str], str | None] = shutil.which,
-    kvm_device: Path = KVM_DEVICE,
-    access: Callable[[Path, int], bool] = os.access,
-) -> None:
-    """Check the commands and KVM access a run needs, reporting every problem at once.
-
-    Whether KVM actually works is known only when QEMU starts; a failure there is a
-    `VmLaunchError`.
-
-    Raises:
-        HostUnavailableError: If any command is missing or `/dev/kvm` is not usable.
-    """
-    problems: list[str] = []
-    missing = [tool for tool in REQUIRED_TOOLS if which(tool) is None]
-    if missing:
-        problems.append(f"missing commands: {', '.join(missing)}")
-    if not kvm_device.exists():
-        problems.append(f"{kvm_device} does not exist, so KVM acceleration is unavailable")
-    elif not access(kvm_device, os.R_OK | os.W_OK):
-        problems.append(f"no read/write access to {kvm_device}")
-    if problems:
-        raise HostUnavailableError(
-            "; ".join(problems), context={"missing_commands": missing, "kvm_device": str(kvm_device)}
-        )
-
-
-# ----------------------------------------------------------------------------------------------------
 def default_cache_dir(environ: Mapping[str, str]) -> Path:
     """Return `$XDG_CACHE_HOME/cloud-boot`, falling back to `~/.cache/cloud-boot`."""
     return _xdg_base(environ, "XDG_CACHE_HOME", Path(".cache")) / "cloud-boot"
@@ -387,7 +334,8 @@ def production_dependencies(
 ) -> RunDependencies:
     """Wire the real host adapters: image cache, QEMU, SSH, and the run workspace.
 
-    Every adapter shares one `CommandRunner` and the default monotonic clock, which
+    Preflight checks the same cache and artifact directories the run will use. Every adapter
+    shares one `CommandRunner` and the default monotonic clock, which
     `QemuBackend` requires to measure its deadlines on the same timeline as its runner. The
     runner and the workspace share the run's one `redactor`, so live process output and every
     artifact are redacted before they are written. The runner, the image cache, and the SSH
@@ -397,7 +345,9 @@ def production_dependencies(
     host = CommandRunner(redactor=redactor, cancellation=cancellation)
     sleeper = cancellation.sleep if cancellation is not None else time.sleep
     return RunDependencies(
-        preflight=check_host,
+        preflight=lambda: require_host(
+            check_host(cache_dir=cache_dir, artifact_root=artifact_root, runner=host)
+        ),
         create_workspace=lambda: RunWorkspace.create(artifact_root, redactor=redactor),
         image_store=ImageStore(cache_dir, command_runner=host),
         create_identity=lambda directory, deadline: create_access_identity(
@@ -459,7 +409,7 @@ class RunCoordinator:
         attempted, with every declared assertion in it.
         """
         try:
-            self._progress("preflight", "checking host commands and KVM access")
+            self._progress("preflight", "checking host capabilities")
             self._deps.preflight()
             workspace = self._deps.create_workspace()
         except CloudBootError as e:

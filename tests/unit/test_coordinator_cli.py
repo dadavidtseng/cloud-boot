@@ -23,7 +23,6 @@ from cloud_boot.coordinator import (
     HostUnavailableError,
     RunCoordinator,
     RunResult,
-    check_host,
     default_artifact_root,
     default_cache_dir,
 )
@@ -334,29 +333,6 @@ def test_cleanup_problems_become_warnings_without_changing_the_exit_code(
     assert "destroy" in harness.events
 
 
-def test_check_host_reports_every_problem_at_once(tmp_path: Path) -> None:
-    present = {"qemu-system-x86_64", "ssh-keygen"}
-
-    with pytest.raises(HostUnavailableError) as raised:
-        check_host(
-            which=lambda tool: f"/usr/bin/{tool}" if tool in present else None,
-            kvm_device=tmp_path / "kvm",
-        )
-
-    assert raised.value.exit_code == ExitCode.HOST_UNAVAILABLE
-    assert "missing commands: qemu-img, ssh" in raised.value.message
-    assert "does not exist" in raised.value.message
-
-    (tmp_path / "kvm").touch()
-    with pytest.raises(HostUnavailableError, match="no read/write access"):
-        check_host(
-            which=lambda tool: f"/usr/bin/{tool}",
-            kvm_device=tmp_path / "kvm",
-            access=lambda _path, _mode: False,
-        )
-    check_host(which=lambda tool: f"/usr/bin/{tool}", kvm_device=tmp_path / "kvm")
-
-
 def test_default_directories_follow_xdg_and_ignore_relative_values() -> None:
     absolute = {"HOME": "/home/u", "XDG_CACHE_HOME": "/xdg/cache", "XDG_STATE_HOME": "/xdg/state"}
     relative = {"HOME": "/home/u", "XDG_CACHE_HOME": "cache", "XDG_STATE_HOME": ""}
@@ -384,7 +360,7 @@ def test_cli_help_and_version_exit_0() -> None:
 
 @pytest.mark.parametrize(
     "argv",
-    [[], ["run"], ["doctor"], ["compare", "a", "b"], ["run", "s.yaml", "--no-such-option"]],
+    [[], ["run"], ["compare", "a", "b"], ["run", "s.yaml", "--no-such-option"]],
 )
 def test_cli_rejects_unsupported_usage_with_exit_2(argv: list[str]) -> None:
     code, stdout, stderr = run_cli(argv)

@@ -2,7 +2,7 @@
 # coordinator.py
 # ----------------------------------------------------------------------------------------------------
 
-"""Milestone 0 run coordinator: one scenario, one boot, one VM, one deterministic exit code.
+"""Run coordinator: one scenario, one boot, one VM, one deterministic exit code.
 
 `RunCoordinator` sequences a run through the ports in `RunDependencies`, so tests drive it with
 fakes and `production_dependencies` wires the real image cache, QEMU, and SSH. Every resource

@@ -168,6 +168,7 @@ class _RedactingStream:
         self._broken = False
 
     def write(self, text: str) -> int:
+        """Write `text` redacted; once the stream has broken, drop it."""
         if not self._broken:
             try:
                 self._stream.write(self._redactor.redact_text(text))
@@ -176,6 +177,7 @@ class _RedactingStream:
         return len(text)
 
     def flush(self) -> None:
+        """Flush the stream, unless it has broken."""
         if not self._broken:
             try:
                 self._stream.flush()
@@ -183,6 +185,7 @@ class _RedactingStream:
                 self._break()
 
     def _break(self) -> None:
+        """Stop writing, and point a real broken descriptor at `/dev/null`."""
         self._broken = True
         try:
             descriptor = self._stream.fileno()  # type: ignore[attr-defined]
@@ -268,9 +271,11 @@ class _Console:
         self._stream.flush()
 
     def debug(self, phase: str, message: str) -> None:
+        """Log a `DEBUG` record."""
         self.log("DEBUG", phase, message)
 
     def info(self, phase: str, message: str) -> None:
+        """Log an `INFO` record; this is the progress callback the runner gets."""
         self.log("INFO", phase, message)
 
     def failure(self, failure: CloudBootError) -> None:

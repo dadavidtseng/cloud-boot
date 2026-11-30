@@ -1,4 +1,4 @@
-"""Contract tests for the Milestone 0 run coordinator and the `run` CLI."""
+"""Contract tests for the run coordinator and the `run` CLI."""
 
 from __future__ import annotations
 

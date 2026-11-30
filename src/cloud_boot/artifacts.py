@@ -556,6 +556,7 @@ class RunWorkspace:
         return sorted(references)
 
     def _retention_of(self, relative: str) -> Retention:
+        """Return `sensitive` for `transient/` and raw binaries, else `durable`."""
         in_transient = PurePosixPath(relative).parts[0] == TRANSIENT_DIRNAME
         return "sensitive" if in_transient or relative in self._sensitive else "durable"
 

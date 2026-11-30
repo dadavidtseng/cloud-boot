@@ -5,8 +5,9 @@
 """Run-scoped secret redaction for text, bytes, structured objects, and streamed output.
 
 One `Redactor` exists per invocation. The CLI registers every `CLOUD_BOOT_SECRET_*` variable in
-it before anything is written, and every destination (stderr, stdout, `tool.log`, and later
-process logs and reports) passes its output through the same instance before persisting it.
+it before anything is written, and every destination (stderr, stdout, `tool.log`, process
+output, artifacts, and reports) passes its output through the same instance before persisting
+it.
 
 Each secret is matched in its plain form and in common encodings: JSON string escaping, URL
 encoding, and base64 (standard and URL-safe, padded and unpadded) of the whole value. An
@@ -262,4 +263,5 @@ class RedactingLineSink:
             del self._buffer[:cut]
 
     def _emit(self, data: bytes) -> None:
+        """Redact `data` and pass it to the destination."""
         self._write(self._redactor.redact_bytes(data))

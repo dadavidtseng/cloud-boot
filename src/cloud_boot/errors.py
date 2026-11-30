@@ -81,10 +81,10 @@ class ExitCode(IntEnum):
         TIMEOUT: The run's time limit, or a command's deadline, ran out.
         REPORT: Evidence or the report could not be written.
         INTERNAL: An unexpected cloud-boot bug.
-        SIGHUP: Reserved; no handler exists yet, so SIGHUP ends the process without cleanup.
+        SIGHUP: Stopped by SIGHUP. During a run, cleanup and the report still run first.
         SIGINT: Interrupted with Ctrl-C. Once a run has started, cleanup and the report still
             run first.
-        SIGTERM: Reserved; no handler exists yet, so SIGTERM ends the process without cleanup.
+        SIGTERM: Stopped by SIGTERM. During a run, cleanup and the report still run first.
     """
 
     SUCCESS = 0

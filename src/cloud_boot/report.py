@@ -131,6 +131,7 @@ def terminal_state(failure: CloudBootError | None) -> RunState:
     return RunState.COMPLETED if failure is None else _failure_state(failure.exit_code)
 
 
+# ----------------------------------------------------------------------------------------------------
 def _failure_state(exit_code: int) -> RunState:
     """Return the terminal state an error's exit code implies: timed out, interrupted, or failed."""
     if exit_code == ExitCode.TIMEOUT:

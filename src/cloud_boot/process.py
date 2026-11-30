@@ -161,6 +161,7 @@ class ProcessTimeoutError(CloudBootError):
 
 # ----------------------------------------------------------------------------------------------------
 def _signal_name(signum: int) -> str:
+    """Return a signal's name, such as `SIGTERM`, or `signal N` if it has none."""
     try:
         return signal.Signals(signum).name
     except ValueError:
@@ -281,6 +282,7 @@ class ByteWriter(Protocol):
 type Sink = ByteWriter | Callable[[bytes], object] | None
 
 
+# ----------------------------------------------------------------------------------------------------
 class PopenLike(Protocol):
     """The part of `subprocess.Popen` that `ManagedProcess` uses; test fakes implement only this."""
 
@@ -558,6 +560,7 @@ class _WaitAborted(Exception):
         self.signum = signum
 
 
+# ----------------------------------------------------------------------------------------------------
 class ManagedProcess:
     """A running child process: bounded waiting, process-group signals, and live output capture.
 

@@ -7,9 +7,9 @@ NoCloud seed data from a declarative scenario, checks the resulting guest state 
 keeps the console, cloud-init logs, and a JSON report as evidence.
 
 > **Status: Milestone 0 (pre-release).** This is a working vertical slice, not a release. It
-> verifies the image with the published SHA-256 checksum only; it does **not** yet authenticate
-> the checksum file's GPG signature, and it is not a security boundary for untrusted images or
-> user-data. Do not rely on it for anything security-sensitive.
+> authenticates Ubuntu's signed `SHA256SUMS` with `gpgv` and the installed Ubuntu cloud-image
+> keyring, then checks the image digest, but it is not a security boundary for untrusted
+> images or user-data. Do not rely on it for anything security-sensitive.
 
 ## Requirements
 
@@ -18,7 +18,7 @@ keeps the console, cloud-init logs, and a JSON report as evidence.
 - Host packages:
 
   ```bash
-  sudo apt install qemu-system-x86 qemu-utils openssh-client
+  sudo apt install qemu-system-x86 qemu-utils openssh-client gpgv ubuntu-keyring
   ```
 
 - Read and write access to `/dev/kvm`. Join the `kvm` group, then start a new login session
@@ -165,8 +165,11 @@ arbitrary package disappeared.
 
 ## Milestone 0 limitations
 
-- **Checksum only:** the image digest is checked against `SHA256SUMS`, but the GPG signature on
-  `SHA256SUMS` is not verified yet. Reports record `signature_authenticated: false`.
+- **Trust root:** `SHA256SUMS` must be signed by a key in
+  `/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg` (from `ubuntu-keyring`). The accepted
+  key is "UEC Image Automatic Signing Key", fingerprint
+  `D2EB 4462 6FDD C30B 513D 5BB7 1A5D 6C4C 7DB8 7C81`. Images cached before signature checks
+  existed are downloaded again.
 - **No secrets:** `${secret:...}` references are rejected because output redaction does not
   exist yet.
 - **One VM, one boot:** each run boots a single guest once. Multi-boot, reboot, and fault

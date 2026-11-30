@@ -2,11 +2,12 @@
 # image_store.py
 # ----------------------------------------------------------------------------------------------------
 
-"""Checksum-verified Ubuntu cloud-image download and cache primitives.
+"""Authenticated Ubuntu cloud-image download and cache primitives.
 
 `ImageStore.resolve` returns a `VerifiedImage` whose bytes match the SHA-256 listed in the
-release's `SHA256SUMS`. That file itself is not yet signature-checked (Task 12 adds `gpgv`),
-so results are `checksum_verified` but never `signature_authenticated`.
+release's `SHA256SUMS`, and whose `SHA256SUMS` carries a valid detached signature
+(`SHA256SUMS.gpg`) from a key in a separately installed trusted keyring. `gpgv` checks the
+signature before the image is downloaded; no trust key is ever fetched from the image server.
 
 Cache layout under `cache_dir`::
 
@@ -42,7 +43,7 @@ from urllib.request import Request, urlopen
 
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .models import ImageSpec
-from .process import Clock, CommandRunner
+from .process import Clock, CommandRunner, CommandSpec, tail_text
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = ["ImageStore", "ImageStoreError", "VerifiedImage"]
@@ -51,6 +52,9 @@ __all__ = ["ImageStore", "ImageStoreError", "VerifiedImage"]
 DEFAULT_BASE_URL = "https://cloud-images.ubuntu.com/noble/current/"
 DEFAULT_MAX_IMAGE_BYTES = 2 * 1024 * 1024 * 1024  # Noble images are about 600 MB.
 DEFAULT_MAX_CHECKSUMS_BYTES = 8 * 1024 * 1024
+DEFAULT_MAX_SIGNATURE_BYTES = 64 * 1024  # Ubuntu's detached signature is under 1 KB.
+DEFAULT_TRUSTED_KEYRING = Path("/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg")
+GPGV_TIMEOUT_SECONDS = 60.0
 DEFAULT_CHUNK_SIZE = 1024 * 1024
 DEFAULT_RETRY_ATTEMPTS = 3  # Total attempts, including the first.
 DEFAULT_RESOLVE_TIMEOUT_SECONDS = 30 * 60.0
@@ -58,6 +62,12 @@ SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 # One `sha256sum` output line: digest, then " " (text mode) or "*" (binary mode),
 # then a bare filename with no directory part.
 CHECKSUM_LINE_PATTERN = re.compile(r"^([0-9a-fA-F]{64}) [ *]([^\s/\\]+)$")
+# OpenPGP v4 fingerprints are 40 hex digits and v5 fingerprints 64; gpgv prints them uppercase.
+FINGERPRINT_PATTERN = re.compile(r"^(?:[0-9A-F]{40}|[0-9A-F]{64})$")
+# gpgv status keywords that reject a signature whatever the exit code says.
+_REJECTING_STATUSES = frozenset(
+    {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY", "NODATA"}
+)
 
 # ----------------------------------------------------------------------------------------------------
 # Sleeps up to the given seconds, returning early once the event is set; the result is ignored, so
@@ -100,23 +110,54 @@ def _is_retryable(status: int) -> bool:
 
 
 # ----------------------------------------------------------------------------------------------------
+def _signer_fingerprint(status_output: bytes) -> str | None:
+    """Return the signer's primary-key fingerprint from `gpgv --status-fd` output, or `None`.
+
+    The output is accepted only if it has at least one `VALIDSIG` line and no rejecting status,
+    so a good signature next to a bad one still fails. The exit code is checked separately:
+    neither signal alone is enough. With several valid signatures, the first one names the
+    signer.
+    """
+    fingerprints: list[str] = []
+    for line in status_output.decode("utf-8", errors="replace").splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[0] != "[GNUPG:]":
+            continue
+        keyword = fields[1]
+        if keyword in _REJECTING_STATUSES:
+            return None
+        # VALIDSIG <fpr> <date> <timestamp> <expiry> <version> <reserved> <pk-algo> <hash-algo>
+        # <sig-class> <primary-fpr>; the primary key is the one a keyring is trusted for.
+        if keyword == "VALIDSIG":
+            if len(fields) < 12 or FINGERPRINT_PATTERN.fullmatch(fields[11]) is None:
+                return None
+            fingerprints.append(fields[11])
+    return fingerprints[0] if fingerprints else None
+
+
+# ----------------------------------------------------------------------------------------------------
 class ImageStoreError(CloudBootError):
     """Expected failure while resolving or caching a cloud image.
 
     Failures default to the preparation exit code; deadline expiry uses the timeout exit code.
+    Authenticity failures keep the preparation exit code but use the `image-authentication-failed`
+    code, so scripts can tell a rejected signature from a full disk.
     """
 
     def __init__(
         self,
         message: str,
         *,
+        code: str = "image-store-error",
+        remediation: str | None = None,
         context: Mapping[str, object] | None = None,
         exit_code: ExitCode = ExitCode.PREPARATION,
     ) -> None:
         super().__init__(
             message,
-            code="image-store-error",
+            code=code,
             phase=ErrorPhase.PREPARATION,
+            remediation=remediation,
             context=context,
             exit_code=exit_code,
         )
@@ -125,7 +166,7 @@ class ImageStoreError(CloudBootError):
 # ----------------------------------------------------------------------------------------------------
 @dataclass(frozen=True, slots=True)
 class VerifiedImage:
-    """Immutable identity and provenance for a checksum-verified image.
+    """Immutable identity and provenance for a verified image.
 
     Attributes:
         path: Content-addressed cache file; the VM uses it as a read-only backing image.
@@ -134,8 +175,10 @@ class VerifiedImage:
         source_url: URL the image was downloaded from.
         retrieved_at: Wall-clock time of the download, in seconds since the epoch.
         checksum_verified: The bytes match the digest listed in `SHA256SUMS`.
-        signature_authenticated: `SHA256SUMS` was checked against Ubuntu's signing key;
-            always `False` until Task 12.
+        signature_authenticated: `gpgv` accepted the detached signature on `SHA256SUMS`
+            against the trusted keyring. `ImageStore` never returns an image without it; the
+            `False` default exists only for callers that build a `VerifiedImage` by hand.
+        signer_fingerprint: Primary-key fingerprint of the key that signed `SHA256SUMS`.
     """
 
     path: Path
@@ -145,11 +188,12 @@ class VerifiedImage:
     retrieved_at: float
     checksum_verified: bool = True
     signature_authenticated: bool = False
+    signer_fingerprint: str | None = None
 
 
 # ----------------------------------------------------------------------------------------------------
 class ImageStore:
-    """Resolve and cache the checksum-verified Noble image.
+    """Resolve and cache the authenticated Noble image.
 
     A single monotonic budget covers lock acquisition, cache hashing, network reads, and retries.
     Cached releases stay pinned until their metadata is removed. The sleeper receives the
@@ -164,13 +208,17 @@ class ImageStore:
     Args:
         cache_dir: Root of the cache; created on first use.
         downloader: Opens a URL for streaming; defaults to urllib with a 30-second socket timeout.
-        command_runner: Reserved for signature verification (Task 12); never invoked yet.
+        command_runner: Runs `gpgv`; defaults to a `CommandRunner` with the default environment.
+        trusted_keyring: Keyring holding the keys `SHA256SUMS` may be signed with; it is made
+            absolute, because `gpgv` looks up a relative name in its home directory instead.
+            Images cached under a different keyring are downloaded again.
         wall_clock: Source of `retrieved_at` and of `Retry-After` dates.
         monotonic: Clock for every deadline.
         sleeper: Waits between lock polls and download retries.
         base_url: Directory holding the image and `SHA256SUMS`.
         max_image_bytes: Largest image accepted, downloaded or cached.
         max_checksums_bytes: Largest `SHA256SUMS` accepted.
+        max_signature_bytes: Largest `SHA256SUMS.gpg` accepted.
         chunk_size: Bytes per read, and the most the downloader may return at once.
         retry_attempts: Total download attempts per URL, including the first.
         retry_base_seconds: First backoff delay; doubles on each attempt.
@@ -186,19 +234,21 @@ class ImageStore:
         *,
         downloader: Downloader | None = None,
         command_runner: CommandRunner | None = None,
+        trusted_keyring: str | Path = DEFAULT_TRUSTED_KEYRING,
         wall_clock: Clock = time.time,
         monotonic: Clock = time.monotonic,
         sleeper: CancellableSleeper = _sleep_until_cancelled,
         base_url: str = DEFAULT_BASE_URL,
         max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
         max_checksums_bytes: int = DEFAULT_MAX_CHECKSUMS_BYTES,
+        max_signature_bytes: int = DEFAULT_MAX_SIGNATURE_BYTES,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
         retry_base_seconds: float = 0.5,
         resolve_timeout_seconds: float = DEFAULT_RESOLVE_TIMEOUT_SECONDS,
     ) -> None:
-        if max_image_bytes <= 0 or max_checksums_bytes <= 0 or chunk_size <= 0:
-            raise ValueError("image and checksum-file limits and chunk size must be positive")
+        if min(max_image_bytes, max_checksums_bytes, max_signature_bytes, chunk_size) <= 0:
+            raise ValueError("image, checksum, and signature limits and chunk size must be positive")
         if retry_attempts <= 0 or retry_base_seconds < 0 or not math.isfinite(retry_base_seconds):
             raise ValueError(
                 "retry attempts must be positive and the retry base delay finite and non-negative"
@@ -208,7 +258,8 @@ class ImageStore:
 
         self.cache_dir = Path(cache_dir)
         self._downloader = downloader or self._urllib_downloader
-        self._command_runner = command_runner
+        self._command_runner = command_runner or CommandRunner()
+        self._trusted_keyring = Path(trusted_keyring).absolute()
         self._wall_clock = wall_clock
         self._monotonic = monotonic
         self._sleeper = sleeper
@@ -216,6 +267,7 @@ class ImageStore:
         self._base_url = base_url.rstrip("/") + "/"
         self._max_image_bytes = max_image_bytes
         self._max_checksums_bytes = max_checksums_bytes
+        self._max_signature_bytes = max_signature_bytes
         self._chunk_size = chunk_size
         self._retry_attempts = retry_attempts
         self._retry_base_seconds = retry_base_seconds
@@ -353,13 +405,18 @@ class ImageStore:
         digest = metadata.get("digest")
         size_bytes = metadata.get("size_bytes")
         retrieved_at = metadata.get("retrieved_at")
+        signer_fingerprint = metadata.get("signer_fingerprint")
         source_url = f"{self._base_url}{basename}"
 
         if (
             metadata.get("basename") != basename
-            # Task 12 must change this to require an authenticated signature.
             or metadata.get("checksum_verified") is not True
-            or metadata.get("signature_authenticated") is not False
+            # Entries written before authentication existed are misses, so they are replaced.
+            or metadata.get("signature_authenticated") is not True
+            or not isinstance(signer_fingerprint, str)
+            or FINGERPRINT_PATTERN.fullmatch(signer_fingerprint) is None
+            # An image trusted under another keyring is not trusted under this one.
+            or metadata.get("trusted_keyring") != str(self._trusted_keyring)
             or not isinstance(digest, str)
             or SHA256_PATTERN.fullmatch(digest) is None
             # `bool` is a subclass of `int`, so check the exact type.
@@ -388,6 +445,8 @@ class ImageStore:
             size_bytes=actual_size,
             source_url=source_url,
             retrieved_at=float(retrieved_at),
+            signature_authenticated=True,
+            signer_fingerprint=signer_fingerprint,
         )
 
     def _hash_file(self, path: Path, deadline: float) -> tuple[str, int]:
@@ -417,12 +476,17 @@ class ImageStore:
     def _download_and_cache(self, spec: ImageSpec, basename: str, deadline: float) -> VerifiedImage:
         """Download, verify, and atomically publish the image, then point the release at it.
 
-        Nothing is written until `SHA256SUMS` names the image. The partial file is removed on any
-        failure, so the cache holds only verified images.
+        Nothing is written to the cache until `gpgv` has authenticated `SHA256SUMS` and it names
+        the image, so a bad signature costs a few kilobytes, not a whole image. The partial file
+        is removed on any failure, so the cache holds only verified images.
         """
+        self._require_trusted_keyring()  # Before any network traffic.
         checksums_url = f"{self._base_url}SHA256SUMS"
         image_url = f"{self._base_url}{basename}"
-        checksums = self._read_checksums(checksums_url, deadline)
+        checksums = self._read_limited(checksums_url, self._max_checksums_bytes, deadline)
+        signature = self._read_limited(f"{checksums_url}.gpg", self._max_signature_bytes, deadline)
+        # Parse the same bytes gpgv checked, never a second copy.
+        signer_fingerprint = self._authenticate_checksums(checksums, signature, deadline)
         expected_digest = self._parse_checksums(checksums, basename)
         partial_path: Path | None = None
 
@@ -456,6 +520,8 @@ class ImageStore:
                 size_bytes=size_bytes,
                 source_url=image_url,
                 retrieved_at=self._wall_clock(),
+                signature_authenticated=True,
+                signer_fingerprint=signer_fingerprint,
             )
             self._write_metadata(spec, basename, image, deadline)
             return image
@@ -464,15 +530,96 @@ class ImageStore:
                 with contextlib.suppress(FileNotFoundError):
                     partial_path.unlink()
 
-    def _read_checksums(self, url: str, deadline: float) -> bytes:
-        """Download `SHA256SUMS` into memory, refusing more than `max_checksums_bytes`."""
+    def _require_trusted_keyring(self) -> None:
+        """Fail before downloading if the trusted keyring is missing or unreadable.
+
+        `gpgv` would report a missing keyring as `NO_PUBKEY`, which reads like an untrusted
+        signature; this check names the real problem and how to fix it.
+        """
+        keyring = self._trusted_keyring
+        if not keyring.is_file() or not os.access(keyring, os.R_OK):
+            raise ImageStoreError(
+                f"trusted keyring is missing or unreadable: {keyring}",
+                code="trusted-keyring-unavailable",
+                remediation="install the ubuntu-keyring package, or configure a readable keyring",
+                context={"trusted_keyring": str(keyring)},
+            )
+
+    def _read_limited(self, url: str, limit: int, deadline: float) -> bytes:
+        """Download `url` into memory, refusing more than `limit` bytes."""
         data = bytearray()
+        name = url.rsplit("/", 1)[-1]
         with contextlib.closing(self._download_chunks(url, deadline)) as chunks:
             for chunk in chunks:
-                if len(data) + len(chunk) > self._max_checksums_bytes:
-                    raise ImageStoreError("SHA256SUMS exceeds the configured size limit")
+                if len(data) + len(chunk) > limit:
+                    raise ImageStoreError(f"{name} exceeds the configured size limit")
                 data.extend(chunk)
         return bytes(data)
+
+    def _authenticate_checksums(self, checksums: bytes, signature: bytes, deadline: float) -> str:
+        """Check the detached signature on `SHA256SUMS` with `gpgv` and return the signer.
+
+        `gpgv` runs with a private, empty home directory, so it reads no user configuration and
+        writes no state, and it trusts only `trusted_keyring`. A failure is never retried: a bad
+        or untrusted signature does not improve on a second attempt.
+
+        Returns:
+            The primary-key fingerprint of the signing key.
+
+        Raises:
+            ImageStoreError: The signature is bad, untrusted, expired, revoked, or missing.
+            ProcessStartError: `gpgv` cannot be started, typically because it is not installed.
+            ProcessTimeoutError: `gpgv` does not finish in time.
+        """
+        with tempfile.TemporaryDirectory(prefix="cloud-boot-gpgv-") as workdir:
+            work = Path(workdir)
+            home = work / "home"
+            home.mkdir(mode=0o700)
+            checksums_path = work / "SHA256SUMS"
+            signature_path = work / "SHA256SUMS.gpg"
+            checksums_path.write_bytes(checksums)
+            signature_path.write_bytes(signature)
+            # A relative timeout, not `deadline`: the runner has its own clock, and the store's
+            # may be a fake one in tests.
+            timeout = min(
+                GPGV_TIMEOUT_SECONDS, self._require_time_left(deadline, "manifest authentication")
+            )
+            result = self._command_runner.run(
+                CommandSpec(
+                    argv=(
+                        "gpgv",
+                        "--homedir",
+                        str(home),
+                        "--status-fd",
+                        "1",
+                        "--keyring",
+                        str(self._trusted_keyring),
+                        str(signature_path),
+                        str(checksums_path),
+                    ),
+                    name="gpgv",
+                ),
+                timeout=timeout,
+            )
+
+        # Status output cut at the capture limit could hide a rejecting line, so fail closed.
+        fingerprint = (
+            _signer_fingerprint(result.stdout)
+            if result.succeeded and result.stdout_dropped_bytes == 0
+            else None
+        )
+        if fingerprint is None:
+            raise ImageStoreError(
+                "SHA256SUMS signature is not valid for the trusted keyring",
+                code="image-authentication-failed",
+                context={
+                    "trusted_keyring": str(self._trusted_keyring),
+                    "returncode": result.returncode,
+                    "status_tail": tail_text(result.stdout, 2048),
+                    "stderr_tail": result.stderr_tail(),
+                },
+            )
+        return fingerprint
 
     def _parse_checksums(self, data: bytes, basename: str) -> str:
         """Return the lowercase digest that `SHA256SUMS` lists for `basename`.
@@ -533,7 +680,7 @@ class ImageStore:
         releases = self.cache_dir / "releases"
         releases.mkdir(mode=0o700, exist_ok=True)
         metadata: dict[str, object] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "release": spec.release,
             "architecture": spec.architecture,
             "variant": spec.variant,
@@ -544,7 +691,9 @@ class ImageStore:
             "source_url": image.source_url,
             "retrieved_at": image.retrieved_at,
             "checksum_verified": True,
-            "signature_authenticated": False,
+            "signature_authenticated": True,
+            "signer_fingerprint": image.signer_fingerprint,
+            "trusted_keyring": str(self._trusted_keyring),
         }
         pointer = releases / f"{spec.release}.json"
         temporary_path: Path | None = None

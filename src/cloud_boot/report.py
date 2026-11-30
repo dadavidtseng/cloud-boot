@@ -80,8 +80,8 @@ class ImageIdentity(_ReportModel):
         size_bytes: The image file's size.
         source_url: Where the image was downloaded from.
         checksum_verified: Whether the image matched the release's SHA256SUMS.
-        signature_authenticated: Whether SHA256SUMS itself was signature-checked; false until
-            signature verification exists.
+        signature_authenticated: Whether `gpgv` accepted the signature on SHA256SUMS against
+            the trusted keyring; always true for images from `ImageStore`.
     """
 
     digest: str

@@ -96,9 +96,9 @@ def test_basic_boot_scenario_passes_under_kvm(tmp_path: Path) -> None:
         ("marker-created", "passed"),
         ("ssh-installed", "passed"),
     ], evidence
-    # Milestone 0 verifies the checksum only and must say so.
+    # The image must be both checksum-verified and authenticated by Ubuntu's signing key.
     assert report["image"]["checksum_verified"] is True
-    assert report["image"]["signature_authenticated"] is False
+    assert report["image"]["signature_authenticated"] is True
     boot = run / "boots" / "001-boot"
     for name in ("console.log", "cloud-init.log", "qemu-command.json", "qemu.stderr.log"):
         assert (boot / name).is_file(), f"missing {name}; {evidence}"

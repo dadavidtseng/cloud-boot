@@ -1,4 +1,4 @@
-"""Unit tests for checksum-verified image storage."""
+"""Unit tests for verified image storage; signature checks live in test_image_authentication.py."""
 
 from __future__ import annotations
 
@@ -24,12 +24,54 @@ import pytest
 from cloud_boot.errors import ErrorPhase, ExitCode
 from cloud_boot.image_store import ImageStore, ImageStoreError, _sleep_until_cancelled
 from cloud_boot.models import ImageSpec
-from cloud_boot.process import CommandRunner
+from cloud_boot.process import CommandResult, CommandRunner, CommandSpec, StreamSinks
 
 IMAGE_NAME = "noble-server-cloudimg-amd64.img"
 IMAGE_BYTES = b"cloud-boot image\n"
 IMAGE_DIGEST = hashlib.sha256(IMAGE_BYTES).hexdigest()
 CHECKSUMS = f"{IMAGE_DIGEST} *{IMAGE_NAME}\n"
+SIGNATURE = b"detached signature\n"
+SIGNER = "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
+# Shaped like real `gpgv --status-fd 1` output for Ubuntu's signing key.
+GOOD_STATUS = (
+    "[GNUPG:] NEWSIG\n"
+    f"[GNUPG:] KEY_CONSIDERED {SIGNER} 0\n"
+    "[GNUPG:] GOODSIG 1A5D6C4C7DB87C81 UEC Image Automatic Signing Key <cdimage@ubuntu.com>\n"
+    f"[GNUPG:] VALIDSIG {SIGNER} 2026-10-17 1792268628 0 4 0 1 10 00 {SIGNER}\n"
+).encode()
+
+
+class FakeGpgv(CommandRunner):
+    """Command runner that answers every `gpgv` call with a scripted result."""
+
+    def __init__(self, *, returncode: int = 0, stdout: bytes = GOOD_STATUS) -> None:
+        super().__init__()
+        self.returncode = returncode
+        self.stdout = stdout
+        self.specs: list[CommandSpec] = []
+        self.timeouts: list[float | None] = []
+        # (signature bytes, checksum bytes) as gpgv saw them on disk.
+        self.inputs: list[tuple[bytes, bytes]] = []
+
+    def run(
+        self,
+        spec: CommandSpec,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+        sinks: StreamSinks | None = None,
+    ) -> CommandResult:
+        self.specs.append(spec)
+        self.timeouts.append(timeout)
+        signature_path, checksums_path = spec.argv[-2:]
+        self.inputs.append((Path(signature_path).read_bytes(), Path(checksums_path).read_bytes()))
+        return CommandResult(
+            argv=spec.argv,
+            returncode=self.returncode,
+            stdout=self.stdout,
+            stderr=b"",
+            duration_seconds=0.0,
+        )
 
 
 class FakeResponse(io.BytesIO):
@@ -44,13 +86,21 @@ class FakeResponse(io.BytesIO):
 
 
 class FakeDownloader:
-    """URL keyed response factory recording requests."""
+    """URL keyed response factory recording requests.
+
+    A `SHA256SUMS.gpg` request with no scripted response gets `SIGNATURE` and is recorded in
+    `signature_calls` instead of `calls`, so call-order assertions cover checksums and images.
+    """
 
     def __init__(self, responses: dict[str, list[FakeResponse | Exception]]) -> None:
         self.responses = responses
         self.calls: list[str] = []
+        self.signature_calls: list[str] = []
 
     def __call__(self, url: str) -> FakeResponse:
+        if url.endswith(".gpg") and url not in self.responses:
+            self.signature_calls.append(url)
+            return FakeResponse(SIGNATURE)
         self.calls.append(url)
         value = self.responses[url].pop(0)
         if isinstance(value, Exception):
@@ -72,7 +122,15 @@ class FailingResponse(FakeResponse):
         return super().read(limit if size is None or size < 0 else min(size, limit))
 
 
+def trusted_keyring(tmp_path: Path) -> Path:
+    keyring = tmp_path / "trusted.gpg"
+    keyring.touch()
+    return keyring
+
+
 def store(tmp_path: Path, downloader: FakeDownloader, **kwargs: Any) -> ImageStore:
+    kwargs.setdefault("command_runner", FakeGpgv())
+    kwargs.setdefault("trusted_keyring", trusted_keyring(tmp_path))
     return ImageStore(tmp_path / "cache", downloader=downloader, **kwargs)
 
 
@@ -95,10 +153,13 @@ def test_downloads_streams_verifies_and_writes_metadata(tmp_path: Path) -> None:
     assert image.digest == IMAGE_DIGEST
     assert image.size_bytes == len(IMAGE_BYTES)
     assert image.checksum_verified is True
-    assert image.signature_authenticated is False
+    assert image.signature_authenticated is True
+    assert image.signer_fingerprint == SIGNER
     metadata = json.loads((tmp_path / "cache" / "releases" / "noble.json").read_text())
     assert metadata["digest"] == IMAGE_DIGEST
-    assert metadata["signature_authenticated"] is False
+    assert metadata["signature_authenticated"] is True
+    assert metadata["signer_fingerprint"] == SIGNER
+    assert metadata["trusted_keyring"] == str(tmp_path / "trusted.gpg")
 
 
 def test_reuses_valid_cache_without_downloading(tmp_path: Path) -> None:
@@ -354,15 +415,17 @@ def test_injected_clock_and_command_boundary_are_accepted(tmp_path: Path) -> Non
     downloader = FakeDownloader(
         {checksums_url: [FakeResponse(CHECKSUMS.encode())], image_url: [FakeResponse(IMAGE_BYTES)]}
     )
+    runner = FakeGpgv()
     image = store(
         tmp_path,
         downloader,
         base_url="https://images.test/noble/current/",
-        command_runner=CommandRunner(),
+        command_runner=runner,
         wall_clock=lambda: 123.5,
     ).resolve()
 
     assert image.retrieved_at == 123.5
+    assert [spec.name for spec in runner.specs] == ["gpgv"]
 
 
 def test_rejects_unsupported_image_spec(tmp_path: Path) -> None:
@@ -783,8 +846,10 @@ def test_default_downloader_bounds_blocked_http_operations(tmp_path: Path, phase
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            is_checksums = self.path.endswith("SHA256SUMS")
-            data = CHECKSUMS.encode() if is_checksums else IMAGE_BYTES
+            # The signature is served like the checksums, so the "image" phase blocks on the image.
+            is_signature = self.path.endswith(".gpg")
+            is_checksums = self.path.endswith("SHA256SUMS") or is_signature
+            data = SIGNATURE if is_signature else CHECKSUMS.encode() if is_checksums else IMAGE_BYTES
             should_block = phase != "image" or not is_checksums
             try:
                 if should_block and phase == "headers":
@@ -818,6 +883,8 @@ def test_default_downloader_bounds_blocked_http_operations(tmp_path: Path, phase
     image_store = ImageStore(
         tmp_path / "cache",
         base_url=f"http://127.0.0.1:{server.server_port}/",
+        command_runner=FakeGpgv(),
+        trusted_keyring=trusted_keyring(tmp_path),
         resolve_timeout_seconds=0.4,
     )
     start = time.monotonic()

@@ -18,8 +18,9 @@ import functools
 import json
 import os
 import shutil
+import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,7 +31,13 @@ from .assertions import AssertionResult, all_required_passed, block_all, run_ass
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import ImageStore, VerifiedImage
 from .models import BootPlan, ImageSpec
-from .process import Clock, CommandRunner, ProcessTimeoutError
+from .process import (
+    CancellationToken,
+    CancelledError,
+    Clock,
+    CommandRunner,
+    ProcessTimeoutError,
+)
 from .redact import Redactor
 from .report import (
     REPORT_FILENAME,
@@ -89,6 +96,9 @@ PREPARATION_TIMEOUT_SECONDS = 60.0  # Each of the run key and the overlay.
 COLLECTION_TIMEOUT_SECONDS = 30.0
 SHUTDOWN_REQUEST_TIMEOUT_SECONDS = 30.0
 STOP_TIMEOUT_SECONDS = 60.0
+# After a second signal, how long QEMU gets after SIGTERM before SIGKILL.
+ESCALATION_GRACE_SECONDS = 2.0
+_ESCALATION_POLL_SECONDS = 0.05
 # How much of a guest's stderr a collection warning keeps; a warning is one line in the report.
 _WARNING_DETAIL_BYTES = 512
 # `cloud-init status --wait` exits non-zero for error and degraded states, and the command is
@@ -369,16 +379,23 @@ def _xdg_base(environ: Mapping[str, str], variable: str, fallback: Path) -> Path
 
 # ----------------------------------------------------------------------------------------------------
 def production_dependencies(
-    *, cache_dir: Path, artifact_root: Path, redactor: Redactor | None = None
+    *,
+    cache_dir: Path,
+    artifact_root: Path,
+    redactor: Redactor | None = None,
+    cancellation: CancellationToken | None = None,
 ) -> RunDependencies:
     """Wire the real host adapters: image cache, QEMU, SSH, and the run workspace.
 
     Every adapter shares one `CommandRunner` and the default monotonic clock, which
     `QemuBackend` requires to measure its deadlines on the same timeline as its runner. The
     runner and the workspace share the run's one `redactor`, so live process output and every
-    artifact are redacted before they are written.
+    artifact are redacted before they are written. The runner, the image cache, and the SSH
+    retry backoff share the run's `cancellation` token, so a termination signal stops every
+    wait promptly.
     """
-    host = CommandRunner(redactor=redactor)
+    host = CommandRunner(redactor=redactor, cancellation=cancellation)
+    sleeper = cancellation.sleep if cancellation is not None else time.sleep
     return RunDependencies(
         preflight=check_host,
         create_workspace=lambda: RunWorkspace.create(artifact_root, redactor=redactor),
@@ -391,7 +408,7 @@ def production_dependencies(
         ),
         vm_backend=QemuBackend(host),
         connect=lambda identity, handle: SshTransport(
-            host, identity, host=handle.ssh_host, port=handle.ssh_port
+            host, identity, host=handle.ssh_host, port=handle.ssh_port, sleeper=sleeper
         ),
     )
 
@@ -406,11 +423,17 @@ class RunCoordinator:
     retention, so its warnings include cleanup problems, its artifact list matches what is left,
     and its exit code is the one the CLI returns.
 
+    A termination signal recorded in `cancellation` stops the run at the next wait or step:
+    cleanup then runs as usual and the run ends `interrupted` with exit code 128 plus the
+    signal number. A second signal skips log collection and guest shutdown and stops the QEMU
+    process group at once.
+
     Args:
         dependencies: The host adapters.
         progress: Receives `(phase, message)` progress lines. Failing to write them never
             affects the run.
         retention: What happens to sensitive artifacts when the run ends.
+        cancellation: The run's cancellation token, shared with the adapters.
     """
 
     def __init__(
@@ -419,11 +442,13 @@ class RunCoordinator:
         *,
         progress: Progress | None = None,
         retention: RetentionPolicy | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> None:
         self._deps = dependencies
         self._emit = progress if progress is not None else (lambda _phase, _message: None)
         self._emit_failed = False
         self._retention = retention if retention is not None else RetentionPolicy()
+        self._cancellation = cancellation
 
     def _progress(self, phase: str, message: str) -> None:
         """Report progress; once writing it fails, stop trying and carry on with the run.
@@ -460,13 +485,19 @@ class RunCoordinator:
         failure: CloudBootError | None = None
         try:
             with contextlib.ExitStack() as cleanup:
-                self._execute(loaded, workspace, state, cleanup)
+                try:
+                    self._execute(loaded, workspace, state, cleanup)
+                finally:
+                    # From here on, a first signal no longer aborts waits: cleanup must finish.
+                    if self._cancellation is not None:
+                        self._cancellation.enter_cleanup()
         except CloudBootError as e:
             failure = e
         except KeyboardInterrupt:
             failure = RunInterruptedError()
         except Exception as e:
             failure = UnexpectedRunError(e)
+        failure = self._interruption_or(failure)
         if failure is not None and not state.assertions:
             # Every declared assertion appears in the report; those that never ran are blocked.
             state.assertions = block_all(
@@ -480,6 +511,31 @@ class RunCoordinator:
         )
         state.warnings.extend(warnings)
         return self._finish(state, failure)
+
+    def _interruption_or(self, failure: CloudBootError | None) -> CloudBootError | None:
+        """Return the run's failure, or an interruption if a termination signal arrived.
+
+        Once the user asked the run to stop, its exit code is the signal's, even if the step it
+        interrupted then failed in its own way, for example an SSH command that was killed.
+        The interrupted step's error stays in the context.
+        """
+        token = self._cancellation
+        if token is None or token.signum is None or isinstance(failure, CancelledError):
+            return failure
+        context = (
+            {} if failure is None else {"interrupted_step": f"{failure.code}: {failure.message}"}
+        )
+        return CancelledError(token.signum, context=context)
+
+    def _advance(self, state: _RunState, lifecycle: RunState) -> None:
+        """Checkpoint a transition of the main phase, then stop here if a signal arrived."""
+        self._checkpoint(state, lifecycle)
+        self._stop_if_cancelled()
+
+    def _stop_if_cancelled(self) -> None:
+        """Raise `CancelledError` if a termination signal asked the main phase to stop."""
+        if self._cancellation is not None:
+            self._cancellation.raise_if_aborted()
 
     def _checkpoint(self, state: _RunState, lifecycle: RunState) -> None:
         """Record a lifecycle transition: one event, then an unfinished report naming the state.
@@ -516,11 +572,12 @@ class RunCoordinator:
         scenario = loaded.scenario
         plan = loaded.boots[0]
         deps = self._deps
+        self._stop_if_cancelled()  # A signal may have arrived during preflight.
 
         self._progress("image", f"resolving {scenario.image.release} {scenario.image.architecture}")
         image = deps.image_store.resolve(scenario.image)
         state.image = image
-        self._checkpoint(state, RunState.IMAGE_READY)
+        self._advance(state, RunState.IMAGE_READY)
 
         self._progress("prepare", "creating the run key, seed media, and overlay")
         identity = deps.create_identity(
@@ -537,7 +594,7 @@ class RunCoordinator:
             disk_gib=scenario.resources.disk_gib,
             deadline=self._deadline_in(PREPARATION_TIMEOUT_SECONDS),
         )
-        self._checkpoint(state, RunState.RUN_PREPARED)
+        self._advance(state, RunState.RUN_PREPARED)
 
         boot_dir = boot_directory(1, plan.name)
         console = workspace.open_new(f"{boot_dir}/console.log")
@@ -560,13 +617,13 @@ class RunCoordinator:
         workspace.write_text_atomic(
             f"{boot_dir}/qemu-command.json", json.dumps(list(handle.argv), indent=2) + "\n"
         )
-        self._checkpoint(state, RunState.BOOTING)
+        self._advance(state, RunState.BOOTING)
 
         guest = deps.connect(identity, handle)
         self._progress("ssh", f"waiting for SSH on {handle.ssh_host}:{handle.ssh_port}")
         guest.wait_ready(deadline=run_deadline)
         session["ready"] = guest
-        self._checkpoint(state, RunState.SSH_READY)
+        self._advance(state, RunState.SSH_READY)
         capped = _DeadlineSession(guest, run_deadline, deps.clock)
 
         self._progress("cloud-init", "waiting for cloud-init to finish")
@@ -578,9 +635,9 @@ class RunCoordinator:
                 phase=ErrorPhase.VM,
                 context={"timeout_seconds": scenario.timeout_seconds},
             ) from e
-        self._checkpoint(state, RunState.CLOUD_INIT_TERMINAL)
+        self._advance(state, RunState.CLOUD_INIT_TERMINAL)
 
-        self._checkpoint(state, RunState.ASSERTING)
+        self._advance(state, RunState.ASSERTING)
         self._progress("assertions", f"evaluating {len(plan.assertions)} assertions")
         state.assertions = run_assertions(plan.assertions, capped, boot=plan.name, clock=deps.clock)
         if deps.clock() > run_deadline:
@@ -618,36 +675,86 @@ class RunCoordinator:
 
         Logs and the shutdown request need SSH, so they are skipped if it never became ready.
         QEMU is then signalled at once instead of waiting for a guest that was not asked to stop.
-        Every problem becomes a warning.
+        After a second termination signal they are skipped too, and a signal arriving while
+        QEMU is stopping signals its process group at once. Every problem becomes a warning.
         """
         guest = session.get("ready")
         shutdown_requested = False
-        if guest is not None:
+        if guest is not None and not self._escalated(state):
             self._checkpoint(state, RunState.COLLECTING)
             self._collect(guest, workspace, boot_dir, state)
-            self._progress("shutdown", "asking the guest to power off")
-            try:
-                guest.shutdown(timeout=SHUTDOWN_REQUEST_TIMEOUT_SECONDS)
-                shutdown_requested = True
-            except CloudBootError as e:
-                state.warnings.append(f"guest shutdown request failed: {e.message}")
+            if not self._escalated(state):
+                self._progress("shutdown", "asking the guest to power off")
+                try:
+                    guest.shutdown(timeout=SHUTDOWN_REQUEST_TIMEOUT_SECONDS)
+                    shutdown_requested = True
+                except CloudBootError as e:
+                    state.warnings.append(f"guest shutdown request failed: {e.message}")
+        # A second signal during or right after the shutdown request means: stop waiting.
+        wait_for_guest = shutdown_requested and not self._escalated(state)
         self._checkpoint(state, RunState.STOPPING)
         self._progress("shutdown", "stopping QEMU")
         # A guest that was never asked to power off will not, so give QemuBackend only its own
         # signal window: it then sends SIGTERM at once instead of waiting for the guest.
-        budget = STOP_TIMEOUT_SECONDS if shutdown_requested else DEFAULT_TERMINATION_SECONDS
+        budget = STOP_TIMEOUT_SECONDS if wait_for_guest else DEFAULT_TERMINATION_SECONDS
         try:
-            stopped = self._deps.vm_backend.stop(handle, deadline=self._deadline_in(budget))
+            with self._escalation_watch(handle) as signalled:
+                stopped = self._deps.vm_backend.stop(handle, deadline=self._deadline_in(budget))
         except CloudBootError as e:
             state.warnings.append(f"QEMU did not stop cleanly: {e.message}")
             return
         state.stop_reason = stopped.reason
+        if signalled and stopped.reason == StopReason.EXITED:
+            # QEMU exited because the watcher signalled it, not because the guest powered off.
+            state.stop_reason = StopReason.KILLED if "kill" in signalled else StopReason.TERMINATED
         for failure in stopped.result.sink_failures:
             state.warnings.append(f"console log {failure.stream} write failed: {failure.error}")
         try:
             workspace.write_bytes(f"{boot_dir}/qemu.stderr.log", stopped.result.stderr)
         except ArtifactError as e:
             state.warnings.append(f"could not save QEMU stderr: {e.message}")
+
+    def _escalated(self, state: _RunState) -> bool:
+        """Whether a second signal asked to skip the orderly shutdown; say so once if it did."""
+        if self._cancellation is None or not self._cancellation.escalated:
+            return False
+        note = "second termination signal: stopped QEMU without waiting for the guest"
+        if note not in state.warnings:
+            state.warnings.append(note)
+        return True
+
+    @contextlib.contextmanager
+    def _escalation_watch(self, handle: VmHandle) -> Iterator[list[str]]:
+        """While QEMU stops, answer a second signal by signalling its process group at once.
+
+        A watcher thread, not the signal handler, sends SIGTERM to the group and SIGKILL after
+        `ESCALATION_GRACE_SECONDS`, so a guest-shutdown wait never delays an escalation. The
+        yielded list records what was sent: `"term"`, then `"kill"`.
+        """
+        token = self._cancellation
+        signalled: list[str] = []
+        if token is None:
+            yield signalled
+            return
+        done = threading.Event()
+
+        def watch() -> None:
+            while not done.wait(_ESCALATION_POLL_SECONDS):
+                if token.escalated:
+                    handle.process.terminate()
+                    signalled.append("term")
+                    if not done.wait(ESCALATION_GRACE_SECONDS):
+                        handle.process.kill()
+                        signalled.append("kill")
+                    return
+
+        thread = threading.Thread(target=watch, name="cloud-boot-escalation", daemon=True)
+        thread.start()
+        try:
+            yield signalled
+        finally:
+            done.set()
+            thread.join(timeout=1.0)
 
     def _collect(
         self, guest: GuestSession, workspace: RunWorkspace, boot_dir: str, state: _RunState

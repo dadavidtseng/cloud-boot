@@ -13,6 +13,10 @@ Guarantees for every command:
   spawned and a terminal Ctrl-C reaches cloud-boot first.
 - Minimal environment: only allowlisted variables are inherited from the host.
 - Bounded memory: captured stdout/stderr stop growing at a limit; live sinks still see every byte.
+- Redacted live output: with the run's redactor, live sinks receive output only as redacted
+  complete lines, plus the final fragment at EOF. Captures in `CommandResult` stay raw, because
+  callers parse them; whatever is persisted from them goes through the artifact writers, which
+  redact too.
 
 This layer reports what happened and does not interpret exit statuses. Callers decide what a
 status means and which cloud-boot phase and exit code it maps to.
@@ -33,6 +37,7 @@ from pathlib import Path
 from typing import IO, Literal, Protocol, cast
 
 from .errors import CloudBootError, ErrorPhase, ExitCode
+from .redact import RedactingLineSink, Redactor
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
@@ -452,9 +457,11 @@ class ManagedProcess:
         clock: Clock,
         sleeper: Sleeper,
         termination_grace_seconds: float,
+        redactor: Redactor | None = None,
     ) -> None:
         self._process = process
         self.spec = spec
+        self._redactor = redactor
         self._clock = clock
         self._sleeper = sleeper
         self._termination_grace_seconds = termination_grace_seconds
@@ -513,6 +520,12 @@ class ManagedProcess:
 
         def read_stream() -> None:
             forward = sink
+            redacting: RedactingLineSink | None = None
+            if sink is not None and self._redactor is not None:
+                # Partial lines wait here until their newline or EOF, so a secret split across
+                # reads is still matched before the sink sees it.
+                redacting = self._redactor.line_sink(lambda data: _write_sink(sink, data))
+                forward = redacting
             try:
                 read1 = getattr(stream, "read1", None)
                 reader = cast(Callable[[int], bytes], read1) if callable(read1) else stream.read
@@ -530,6 +543,12 @@ class ManagedProcess:
                         self._record_sink_failure(name, e)
                         forward = None
             finally:
+                # Flush the final fragment, unless the sink already failed and was dropped.
+                if redacting is not None and forward is not None:
+                    try:
+                        redacting.close()
+                    except Exception as e:
+                        self._record_sink_failure(name, e)
                 stream.close()
 
         # Daemon, so a reader stuck on a pipe that never reaches EOF cannot keep cloud-boot alive.
@@ -773,6 +792,8 @@ class CommandRunner:
         popen_factory: Creates the child process; `subprocess.Popen` in production.
         default_timeout_seconds: Used by `run` when a caller passes neither timeout nor deadline.
         termination_grace_seconds: Time a process group gets after SIGTERM before SIGKILL.
+        redactor: The run's redactor. When set, every live sink receives redacted complete
+            lines; `None` forwards output unchanged.
     """
 
     def __init__(
@@ -783,6 +804,7 @@ class CommandRunner:
         popen_factory: PopenFactory = subprocess.Popen,
         default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         termination_grace_seconds: float = TERMINATION_GRACE_SECONDS,
+        redactor: Redactor | None = None,
     ) -> None:
         for value in (default_timeout_seconds, termination_grace_seconds):
             if not 0 < value < float("inf"):
@@ -792,6 +814,7 @@ class CommandRunner:
         self._popen_factory = popen_factory
         self._default_timeout_seconds = default_timeout_seconds
         self._termination_grace_seconds = termination_grace_seconds
+        self._redactor = redactor
 
     def _environment(self, spec: CommandSpec) -> dict[str, str]:
         """Build the child environment: allowlisted host variables, overridden by `spec.env`."""
@@ -836,6 +859,7 @@ class CommandRunner:
             clock=self._clock,
             sleeper=self._sleeper,
             termination_grace_seconds=self._termination_grace_seconds,
+            redactor=self._redactor,
         )
 
     def run(

@@ -5,18 +5,30 @@
 """Command-line entry point. Milestone 0 offers only `cloud-boot run <scenario>`.
 
 stdout carries only the run directory's path, so scripts can capture it; everything else goes
-to stderr, one line each: `INFO <phase>: …` for progress, `FAIL`/`WARN <id> (<status>): …` for
-required and optional assertions that did not pass, then `ERROR <phase>: …` and `HINT …` for
+to stderr, one record per line: `INFO <phase>: …` for progress, `FAIL`/`WARN <id> (<status>): …`
+for required and optional assertions that did not pass, then `ERROR <phase>: …` and `HINT …` for
 the failure that ended the run. The return value is the process exit code.
+
+`--quiet` keeps only warnings and errors, `--verbose` adds elapsed times, and `--debug` adds
+`DEBUG` records and writes every record to `tool.log` in the run directory. `--log-format json`
+writes the same records as one JSON object per line instead. Neither format is the report
+contract.
+
+Every line written to stdout, stderr, or `tool.log` first passes through one run-scoped
+`Redactor`, which holds every `CLOUD_BOOT_SECRET_*` value from the environment. Debug mode never
+turns redaction off.
 """
 
 # ----------------------------------------------------------------------------------------------------
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import NoReturn, Protocol, TextIO
 
 from . import __version__
@@ -28,12 +40,22 @@ from .coordinator import (
     production_dependencies,
 )
 from .errors import CloudBootError, ErrorPhase, ExitCode
+from .redact import SECRET_ENV_PREFIX, Redactor
 from .scenario import LoadedScenario, ScenarioValidationError, load_scenario
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = ["build_parser", "main"]
 
 type Progress = Callable[[str, str], None]
+
+
+# ----------------------------------------------------------------------------------------------------
+class _TextSink(Protocol):
+    """The part of a text stream the CLI writes to: a real stream or a redacting wrapper."""
+
+    def write(self, text: str, /) -> object: ...
+
+    def flush(self) -> None: ...
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -45,7 +67,12 @@ class Runner(Protocol):
         ...
 
 
-type RunnerFactory = Callable[[Progress, Mapping[str, str]], Runner]
+# Builds the runner for one invocation. The redactor is the run's only one; Task 13.1 hands it to
+# the process and artifact sinks.
+type RunnerFactory = Callable[[Progress, Mapping[str, str], Redactor], Runner]
+
+_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
+_TOOL_LOG = "tool.log"
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -61,7 +88,7 @@ class _ParserExit(Exception):
 class _Parser(argparse.ArgumentParser):
     """An ArgumentParser that returns control to `main` instead of calling `sys.exit`."""
 
-    def __init__(self, *args: object, stdout: TextIO, stderr: TextIO, **kwargs: object) -> None:
+    def __init__(self, *args: object, stdout: _TextSink, stderr: _TextSink, **kwargs: object) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
         self._stdout = stdout
         self._stderr = stderr
@@ -84,8 +111,130 @@ class _Parser(argparse.ArgumentParser):
 
 
 # ----------------------------------------------------------------------------------------------------
-def build_parser(*, stdout: TextIO, stderr: TextIO) -> argparse.ArgumentParser:
-    """Build the Milestone 0 parser: `run <scenario>`, `--help`, and `--version`."""
+class _RedactingStream:
+    """A text stream wrapper that redacts everything written through it.
+
+    `argparse` writes usage errors and help itself, and an error can quote an argument, so the
+    parser gets these wrappers instead of the raw streams.
+    """
+
+    def __init__(self, stream: _TextSink, redactor: Redactor) -> None:
+        self._stream = stream
+        self._redactor = redactor
+
+    def write(self, text: str) -> int:
+        self._stream.write(self._redactor.redact_text(text))
+        return len(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
+# ----------------------------------------------------------------------------------------------------
+class _Console:
+    """Writes the CLI's stderr records: filtered by level, rendered as text or JSON, redacted.
+
+    Text records keep the established `LABEL subject: message` lines; the label is the level
+    name unless a record names another, such as `FAIL`. JSON records carry `level`, `phase`,
+    `message`, `elapsed_seconds`, and any extra fields.
+
+    Args:
+        stream: Where records go; normally stderr.
+        redactor: The run's redactor; every line passes through it before it is written or kept.
+        threshold: Lowest level written, such as `"INFO"`.
+        log_format: `"text"` or `"json"`.
+        show_elapsed: Append the elapsed time to text records (`--verbose` and `--debug`).
+        keep_lines: Keep every record, rendered as redacted text, for `tool.log`.
+        monotonic: Clock for elapsed times.
+    """
+
+    def __init__(
+        self,
+        stream: _TextSink,
+        redactor: Redactor,
+        *,
+        threshold: str = "INFO",
+        log_format: str = "text",
+        show_elapsed: bool = False,
+        keep_lines: bool = False,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._stream = stream
+        self._redactor = redactor
+        self._threshold = _LEVELS[threshold]
+        self._json = log_format == "json"
+        self._show_elapsed = show_elapsed
+        self._kept: list[str] | None = [] if keep_lines else None
+        self._monotonic = monotonic
+        self._started = monotonic()
+
+    @property
+    def kept_lines(self) -> list[str]:
+        """Redacted text records kept for `tool.log`; empty unless `keep_lines` was set."""
+        return list(self._kept or [])
+
+    def log(
+        self, level: str, phase: str, message: str, *, label: str | None = None, **fields: object
+    ) -> None:
+        """Write one record if its level passes the threshold, and keep it for `tool.log`."""
+        elapsed = round(self._monotonic() - self._started, 3)
+        text = f"{label or level} {phase}: {message}"
+        if self._show_elapsed:
+            text += f" (+{elapsed:.1f}s)"
+        text = self._redactor.redact_text(text)
+        if self._kept is not None:
+            self._kept.append(text)
+        if _LEVELS[level] < self._threshold:
+            return
+        if self._json:
+            record = {
+                "level": level.lower(),
+                "phase": phase,
+                "message": message,
+                "elapsed_seconds": elapsed,
+                **fields,
+            }
+            # Redact the values before encoding; the encoded line is redacted again in case
+            # escaping produced a form only the JSON-escaped pattern matches.
+            line = json.dumps(self._redactor.redact_object(record), sort_keys=True)
+            self._stream.write(self._redactor.redact_text(line) + "\n")
+        else:
+            self._stream.write(text + "\n")
+        self._stream.flush()
+
+    def debug(self, phase: str, message: str) -> None:
+        self.log("DEBUG", phase, message)
+
+    def info(self, phase: str, message: str) -> None:
+        self.log("INFO", phase, message)
+
+    def failure(self, failure: CloudBootError) -> None:
+        """Write the failure that ended the run, then its remediation as a `HINT` line.
+
+        In JSON the remediation is a field of the one error record instead.
+        """
+        if self._json:
+            self.log(
+                "ERROR",
+                failure.phase,
+                failure.message,
+                code=failure.code,
+                exit_code=failure.exit_code,
+                remediation=failure.remediation,
+            )
+            return
+        self.log("ERROR", failure.phase, failure.message)
+        if failure.remediation:
+            # A HINT line has no phase: `HINT <remediation>`.
+            text = self._redactor.redact_text(f"HINT {failure.remediation}")
+            if self._kept is not None:
+                self._kept.append(text)
+            self._stream.write(text + "\n")
+
+
+# ----------------------------------------------------------------------------------------------------
+def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentParser:
+    """Build the Milestone 0 parser: `run <scenario>` with logging options, `--help`, `--version`."""
     parser = _Parser(
         prog="cloud-boot",
         description="Boot an Ubuntu cloud image with QEMU/KVM and verify cloud-init behavior.",
@@ -102,12 +251,31 @@ def build_parser(*, stdout: TextIO, stderr: TextIO) -> argparse.ArgumentParser:
         stderr=stderr,
     )
     run.add_argument("scenario", help="path to the scenario YAML file")
+    verbosity = run.add_mutually_exclusive_group()
+    verbosity.add_argument("--quiet", action="store_true", help="show only warnings and errors")
+    verbosity.add_argument("--verbose", action="store_true", help="add elapsed times")
+    verbosity.add_argument(
+        "--debug",
+        action="store_true",
+        help=f"add debug records and write them all to {_TOOL_LOG} in the run directory",
+    )
+    run.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        default="text",
+        help="stderr format: text lines, or one JSON object per line (default: text)",
+    )
     return parser
 
 
 # ----------------------------------------------------------------------------------------------------
-def _production_runner(progress: Progress, environ: Mapping[str, str]) -> Runner:
-    """Build the real coordinator, with directories taken from the XDG environment."""
+def _production_runner(progress: Progress, environ: Mapping[str, str], redactor: Redactor) -> Runner:
+    """Build the real coordinator, with directories taken from the XDG environment.
+
+    The redactor already guards everything the CLI writes; Task 13.1 passes it on to the
+    process and artifact sinks inside the run.
+    """
+    del redactor
     dependencies = production_dependencies(
         cache_dir=default_cache_dir(environ), artifact_root=default_artifact_root(environ)
     )
@@ -122,65 +290,103 @@ def main(
     stderr: TextIO | None = None,
     environ: Mapping[str, str] | None = None,
     runner_factory: RunnerFactory = _production_runner,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> int:
     """Parse arguments, run the command, and return the process exit code.
 
-    Progress, failures, and remediation go to stderr; stdout carries only the run directory path
-    so scripts can capture it.
+    The run's redactor is built first, from the `CLOUD_BOOT_SECRET_*` variables, so that even
+    usage errors are redacted. A rejected secret does not stop `--help` or `--version`, but it
+    stops `run` with the validation exit code before the scenario is read.
     """
-    out = stdout if stdout is not None else sys.stdout
-    err = stderr if stderr is not None else sys.stderr
+    environment = environ if environ is not None else os.environ
+    redactor = Redactor()
+    rejected = redactor.register_environment(environment)
+    out = _RedactingStream(stdout if stdout is not None else sys.stdout, redactor)
+    err = _RedactingStream(stderr if stderr is not None else sys.stderr, redactor)
     try:
         args = build_parser(stdout=out, stderr=err).parse_args(argv)
     except _ParserExit as e:
         return e.status
+
+    console = _Console(
+        err,
+        redactor,
+        threshold="WARNING" if args.quiet else "DEBUG" if args.debug else "INFO",
+        log_format=args.log_format,
+        show_elapsed=args.verbose or args.debug,
+        keep_lines=args.debug,
+        monotonic=monotonic,
+    )
+    if rejected:
+        for error in rejected:
+            console.failure(error)
+        return int(ExitCode.VALIDATION)
+    secret_names = sorted(name for name in environment if name.startswith(SECRET_ENV_PREFIX))
+    console.debug(
+        "cli",
+        f"cloud-boot {__version__}, arguments: {list(argv if argv is not None else sys.argv[1:])}",
+    )
+    console.debug("cli", f"redacting secrets from: {', '.join(secret_names) or 'none'}")
     try:
-        return _run(
-            args.scenario, out, err, environ if environ is not None else os.environ, runner_factory
-        )
+        return _run(args.scenario, out, console, environment, redactor, runner_factory)
     except KeyboardInterrupt:
         # Interrupted outside a run, such as while loading the scenario or checking the host.
-        err.write(f"ERROR {ErrorPhase.INTERRUPT}: interrupted\n")
+        console.log("ERROR", ErrorPhase.INTERRUPT, "interrupted")
         return int(ExitCode.SIGINT)
     except Exception as e:
-        err.write(f"ERROR {ErrorPhase.INTERNAL}: unexpected {type(e).__name__}: {e}\n")
+        console.log("ERROR", ErrorPhase.INTERNAL, f"unexpected {type(e).__name__}: {e}")
         return int(ExitCode.INTERNAL)
 
 
 # ----------------------------------------------------------------------------------------------------
 def _run(
     scenario: str,
-    out: TextIO,
-    err: TextIO,
+    out: _TextSink,
+    console: _Console,
     environ: Mapping[str, str],
+    redactor: Redactor,
     runner_factory: RunnerFactory,
 ) -> int:
     """Load and run one scenario, write its summary to stderr, and return its exit code."""
     try:
-        loaded = load_scenario(scenario)
+        loaded = load_scenario(scenario, environ)
     except ScenarioValidationError as e:
-        err.write(f"ERROR {ErrorPhase.VALIDATION}: {e}\n")
+        console.log("ERROR", ErrorPhase.VALIDATION, str(e))
         return int(ExitCode.VALIDATION)
+    console.debug("scenario", f"loaded {loaded.source_path} (sha256 {loaded.source_sha256})")
 
-    def progress(phase: str, message: str) -> None:
-        err.write(f"INFO {phase}: {message}\n")
-        err.flush()
-
-    result = runner_factory(progress, environ).run(loaded)
+    result = runner_factory(console.info, environ, redactor).run(loaded)
     for assertion in result.assertions:
         if assertion.status != "passed":
-            label = "FAIL" if assertion.required else "WARN"
-            err.write(f"{label} {assertion.id} ({assertion.status}): {assertion.reason}\n")
+            console.log(
+                "ERROR" if assertion.required else "WARNING",
+                f"{assertion.id} ({assertion.status})",
+                assertion.reason,
+                label="FAIL" if assertion.required else "WARN",
+                assertion=assertion.id,
+                status=assertion.status,
+                required=assertion.required,
+            )
     if result.failure is not None:
-        _write_failure(err, result.failure)
+        console.failure(result.failure)
     if result.run_dir is not None:
+        if console.kept_lines:
+            _write_tool_log(Path(result.run_dir), console)
         out.write(f"{result.run_dir}\n")
     return result.exit_code
 
 
 # ----------------------------------------------------------------------------------------------------
-def _write_failure(err: TextIO, failure: CloudBootError) -> None:
-    """Write the failure that ended the run, and its remediation if there is one."""
-    err.write(f"ERROR {failure.phase}: {failure.message}\n")
-    if failure.remediation:
-        err.write(f"HINT {failure.remediation}\n")
+def _write_tool_log(run_dir: Path, console: _Console) -> None:
+    """Write the kept, already redacted records to `tool.log`, warning instead of failing.
+
+    The file is created exclusively, never through a symlink, and readable only by the user.
+    """
+    path = run_dir / _TOOL_LOG
+    content = "".join(f"{line}\n" for line in console.kept_lines).encode("utf-8")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as file:
+            file.write(content)
+    except OSError as e:
+        console.log("WARNING", "tool-log", f"could not write {path}: {e.strerror or e}")

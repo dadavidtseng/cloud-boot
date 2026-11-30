@@ -31,6 +31,7 @@ from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import ImageStore, VerifiedImage
 from .models import BootPlan, ImageSpec
 from .process import Clock, CommandRunner, ProcessTimeoutError
+from .redact import Redactor
 from .report import (
     REPORT_FILENAME,
     BootResult,
@@ -354,16 +355,20 @@ def _xdg_base(environ: Mapping[str, str], variable: str, fallback: Path) -> Path
 
 
 # ----------------------------------------------------------------------------------------------------
-def production_dependencies(*, cache_dir: Path, artifact_root: Path) -> RunDependencies:
+def production_dependencies(
+    *, cache_dir: Path, artifact_root: Path, redactor: Redactor | None = None
+) -> RunDependencies:
     """Wire the real host adapters: image cache, QEMU, SSH, and the run workspace.
 
     Every adapter shares one `CommandRunner` and the default monotonic clock, which
-    `QemuBackend` requires to measure its deadlines on the same timeline as its runner.
+    `QemuBackend` requires to measure its deadlines on the same timeline as its runner. The
+    runner and the workspace share the run's one `redactor`, so live process output and every
+    artifact are redacted before they are written.
     """
-    host = CommandRunner()
+    host = CommandRunner(redactor=redactor)
     return RunDependencies(
         preflight=check_host,
-        create_workspace=lambda: RunWorkspace.create(artifact_root),
+        create_workspace=lambda: RunWorkspace.create(artifact_root, redactor=redactor),
         image_store=ImageStore(cache_dir, command_runner=host),
         create_identity=lambda directory, deadline: create_access_identity(
             host, directory, deadline=deadline
@@ -571,15 +576,18 @@ class RunCoordinator:
     def _collect(
         self, guest: GuestSession, workspace: RunWorkspace, boot_dir: str, state: _RunState
     ) -> None:
-        """Copy the cloud-init logs while the guest is still up; a failure is only a warning."""
+        """Copy the cloud-init logs while the guest is still up; a failure is only a warning.
+
+        `scp` writes into `transient/`, and the workspace imports each log redacted, so an
+        unredacted copy never lands in the evidence.
+        """
         self._progress("collect", "copying cloud-init logs")
         for remote, name in COLLECTED_LOGS:
+            staged = workspace.transient_dir / f"collected-{name}"
             try:
-                result = guest.copy_from(
-                    remote,
-                    workspace.artifact_path(f"{boot_dir}/{name}"),
-                    timeout=COLLECTION_TIMEOUT_SECONDS,
-                )
+                result = guest.copy_from(remote, staged, timeout=COLLECTION_TIMEOUT_SECONDS)
+                if result.exit_status == 0:
+                    workspace.import_text(f"{boot_dir}/{name}", staged)
             except CloudBootError as e:
                 state.warnings.append(f"could not collect {remote}: {e.message}")
                 continue

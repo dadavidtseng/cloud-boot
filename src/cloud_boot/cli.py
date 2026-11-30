@@ -67,8 +67,8 @@ class Runner(Protocol):
         ...
 
 
-# Builds the runner for one invocation. The redactor is the run's only one; Task 13.1 hands it to
-# the process and artifact sinks.
+# Builds the runner for one invocation. The redactor is the run's only one, and the runner hands
+# it to its process and artifact sinks.
 type RunnerFactory = Callable[[Progress, Mapping[str, str], Redactor], Runner]
 
 _LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
@@ -272,12 +272,12 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
 def _production_runner(progress: Progress, environ: Mapping[str, str], redactor: Redactor) -> Runner:
     """Build the real coordinator, with directories taken from the XDG environment.
 
-    The redactor already guards everything the CLI writes; Task 13.1 passes it on to the
-    process and artifact sinks inside the run.
+    The CLI's redactor is the run's only one: it also guards every process sink and artifact.
     """
-    del redactor
     dependencies = production_dependencies(
-        cache_dir=default_cache_dir(environ), artifact_root=default_artifact_root(environ)
+        cache_dir=default_cache_dir(environ),
+        artifact_root=default_artifact_root(environ),
+        redactor=redactor,
     )
     return RunCoordinator(dependencies, progress=progress)
 

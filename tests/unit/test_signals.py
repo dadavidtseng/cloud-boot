@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
-from test_coordinator_cli import SCENARIO, Harness
+from coordinator_fakes import SCENARIO, Harness
 
 from cloud_boot.cli import RunContext, _RedactingStream, main
 from cloud_boot.coordinator import RunCoordinator, RunResult
@@ -37,17 +37,10 @@ from cloud_boot.process import (
 )
 from cloud_boot.redact import Redactor
 from cloud_boot.report import RunReportV1, RunState
-from cloud_boot.scenario import LoadedScenario, load_scenario
+from cloud_boot.scenario import LoadedScenario
 from cloud_boot.vm import DEFAULT_TERMINATION_SECONDS, StopReason, StopResult, VmHandle, VmLaunchSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-
-
-@pytest.fixture
-def scenario(tmp_path: Path) -> LoadedScenario:
-    path = tmp_path / "basic-boot.yaml"
-    path.write_text(SCENARIO)
-    return load_scenario(path)
 
 
 def later(seconds: float, action: Callable[[], object]) -> threading.Timer:

@@ -1,6 +1,6 @@
 """Unit tests for lifecycle checkpoints, durable events, and the sensitive-artifact policy.
 
-Coordinator tests reuse the fake host from test_coordinator_cli.py, which fails any step on
+Coordinator tests reuse the fake host from coordinator_fakes.py, which fails any step on
 demand, and read `report.json` and `events.ndjson` from disk the way a user would after a crash.
 """
 
@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from coordinator_fakes import SCENARIO, STARTED, Harness
 from pydantic import ValidationError
-from test_coordinator_cli import SCENARIO, STARTED, Harness
 
 from cloud_boot.artifacts import EVENTS_FILENAME, ArtifactError, RetentionPolicy, RunWorkspace
 from cloud_boot.cli import main
@@ -31,7 +31,7 @@ from cloud_boot.report import (
     ScenarioIdentity,
     terminal_state,
 )
-from cloud_boot.scenario import LoadedScenario, load_scenario
+from cloud_boot.scenario import LoadedScenario
 from cloud_boot.seed import SeedBuildError
 from cloud_boot.ssh import SshTransportError
 
@@ -46,13 +46,6 @@ LIFECYCLE = [
     "collecting",
     "stopping",
 ]
-
-
-@pytest.fixture
-def scenario(tmp_path: Path) -> LoadedScenario:
-    path = tmp_path / "basic-boot.yaml"
-    path.write_text(SCENARIO)
-    return load_scenario(path)
 
 
 def run(

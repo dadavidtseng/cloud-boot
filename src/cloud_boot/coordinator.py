@@ -450,20 +450,6 @@ class RunCoordinator:
         self._retention = retention if retention is not None else RetentionPolicy()
         self._cancellation = cancellation
 
-    def _progress(self, phase: str, message: str) -> None:
-        """Report progress; once writing it fails, stop trying and carry on with the run.
-
-        A closed stderr pipe (`cloud-boot run ... | head`) or a vanished terminal raises
-        `OSError` from the progress callback. That must never skip cleanup and leave QEMU
-        running, so the error ends presentation, not the run.
-        """
-        if self._emit_failed:
-            return
-        try:
-            self._emit(phase, message)
-        except OSError:
-            self._emit_failed = True
-
     def run(self, loaded: LoadedScenario) -> RunResult:
         """Run the scenario's single boot and return its exit code and evidence location.
 
@@ -497,7 +483,7 @@ class RunCoordinator:
             failure = RunInterruptedError()
         except Exception as e:
             failure = UnexpectedRunError(e)
-        failure = self._interruption_or(failure)
+        failure = self._prefer_interruption(failure)
         if failure is not None and not state.assertions:
             # Every declared assertion appears in the report; those that never ran are blocked.
             state.assertions = block_all(
@@ -512,7 +498,21 @@ class RunCoordinator:
         state.warnings.extend(warnings)
         return self._finish(state, failure)
 
-    def _interruption_or(self, failure: CloudBootError | None) -> CloudBootError | None:
+    def _progress(self, phase: str, message: str) -> None:
+        """Report progress; once writing it fails, stop trying and carry on with the run.
+
+        A closed stderr pipe (`cloud-boot run ... | head`) or a vanished terminal raises
+        `OSError` from the progress callback. That must never skip cleanup and leave QEMU
+        running, so the error ends presentation, not the run.
+        """
+        if self._emit_failed:
+            return
+        try:
+            self._emit(phase, message)
+        except OSError:
+            self._emit_failed = True
+
+    def _prefer_interruption(self, failure: CloudBootError | None) -> CloudBootError | None:
         """Return the run's failure, or an interruption if a termination signal arrived.
 
         Once the user asked the run to stop, its exit code is the signal's, even if the step it
@@ -526,16 +526,6 @@ class RunCoordinator:
             {} if failure is None else {"interrupted_step": f"{failure.code}: {failure.message}"}
         )
         return CancelledError(token.signum, context=context)
-
-    def _advance(self, state: _RunState, lifecycle: RunState) -> None:
-        """Checkpoint a transition of the main phase, then stop here if a signal arrived."""
-        self._checkpoint(state, lifecycle)
-        self._stop_if_cancelled()
-
-    def _stop_if_cancelled(self) -> None:
-        """Raise `CancelledError` if a termination signal asked the main phase to stop."""
-        if self._cancellation is not None:
-            self._cancellation.raise_if_aborted()
 
     def _checkpoint(self, state: _RunState, lifecycle: RunState) -> None:
         """Record a lifecycle transition: one event, then an unfinished report naming the state.
@@ -647,6 +637,16 @@ class RunCoordinator:
                 context={"timeout_seconds": scenario.timeout_seconds},
             )
 
+    def _advance(self, state: _RunState, lifecycle: RunState) -> None:
+        """Checkpoint a transition of the main phase, then stop here if a signal arrived."""
+        self._checkpoint(state, lifecycle)
+        self._stop_if_cancelled()
+
+    def _stop_if_cancelled(self) -> None:
+        """Raise `CancelledError` if a termination signal asked the main phase to stop."""
+        if self._cancellation is not None:
+            self._cancellation.raise_if_aborted()
+
     def _deadline_in(self, seconds: float) -> float:
         """Return the monotonic deadline `seconds` from now."""
         return self._deps.clock() + seconds
@@ -680,10 +680,10 @@ class RunCoordinator:
         """
         guest = session.get("ready")
         shutdown_requested = False
-        if guest is not None and not self._escalated(state):
+        if guest is not None and not self._note_escalation(state):
             self._checkpoint(state, RunState.COLLECTING)
             self._collect(guest, workspace, boot_dir, state)
-            if not self._escalated(state):
+            if not self._note_escalation(state):
                 self._progress("shutdown", "asking the guest to power off")
                 try:
                     guest.shutdown(timeout=SHUTDOWN_REQUEST_TIMEOUT_SECONDS)
@@ -691,7 +691,7 @@ class RunCoordinator:
                 except CloudBootError as e:
                     state.warnings.append(f"guest shutdown request failed: {e.message}")
         # A second signal during or right after the shutdown request means: stop waiting.
-        wait_for_guest = shutdown_requested and not self._escalated(state)
+        wait_for_guest = shutdown_requested and not self._note_escalation(state)
         self._checkpoint(state, RunState.STOPPING)
         self._progress("shutdown", "stopping QEMU")
         # A guest that was never asked to power off will not, so give QemuBackend only its own
@@ -714,8 +714,8 @@ class RunCoordinator:
         except ArtifactError as e:
             state.warnings.append(f"could not save QEMU stderr: {e.message}")
 
-    def _escalated(self, state: _RunState) -> bool:
-        """Whether a second signal asked to skip the orderly shutdown; say so once if it did."""
+    def _note_escalation(self, state: _RunState) -> bool:
+        """Record a second termination signal as a warning, once; return whether one arrived."""
         if self._cancellation is None or not self._cancellation.escalated:
             return False
         note = "second termination signal: stopped QEMU without waiting for the guest"

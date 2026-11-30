@@ -370,44 +370,6 @@ def _production_runner(progress: Progress, environ: Mapping[str, str], context: 
 
 
 # ----------------------------------------------------------------------------------------------------
-@contextlib.contextmanager
-def _signals_recorded_in(token: CancellationToken) -> Iterator[None]:
-    """Record SIGINT, SIGTERM, and SIGHUP in `token` while the run executes, then restore.
-
-    The handler only appends the signal to the token; the run notices it at its next wait or
-    step, cleans up, and ends with exit code 128 plus the first signal's number. A SIGHUP the
-    parent process set to be ignored, as `nohup` does, stays ignored. Handlers can only be
-    installed from the main thread; anywhere else, nothing changes.
-    """
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-
-    def record(signum: int, _frame: FrameType | None) -> None:
-        token.request(signum)  # State only: no I/O, no locks, no subprocesses.
-
-    previous: dict[signal.Signals, object] = {}
-    try:
-        for stop_signal in _STOP_SIGNALS:
-            current = signal.getsignal(stop_signal)
-            if stop_signal == signal.SIGHUP and current == signal.SIG_IGN:
-                continue
-            previous[stop_signal] = current
-            signal.signal(stop_signal, record)
-        yield
-    finally:
-        for stop_signal, handler in previous.items():
-            # `None` means a handler installed outside Python; the default is the closest match.
-            signal.signal(stop_signal, signal.SIG_DFL if handler is None else handler)  # type: ignore[arg-type]
-
-
-# ----------------------------------------------------------------------------------------------------
-def _is_ci(environ: Mapping[str, str]) -> bool:
-    """Whether the `CI` variable says this is a CI job, as most CI systems set it to `true`."""
-    return environ.get("CI", "").strip().lower() not in _NOT_CI
-
-
-# ----------------------------------------------------------------------------------------------------
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -485,6 +447,12 @@ def main(
 
 
 # ----------------------------------------------------------------------------------------------------
+def _is_ci(environ: Mapping[str, str]) -> bool:
+    """Whether the `CI` variable says this is a CI job, as most CI systems set it to `true`."""
+    return environ.get("CI", "").strip().lower() not in _NOT_CI
+
+
+# ----------------------------------------------------------------------------------------------------
 def _run(
     scenario: str,
     out: _TextSink,
@@ -525,6 +493,38 @@ def _run(
             _write_tool_log(Path(result.run_dir), console)
         out.write(f"{result.run_dir}\n")
     return result.exit_code
+
+
+# ----------------------------------------------------------------------------------------------------
+@contextlib.contextmanager
+def _signals_recorded_in(token: CancellationToken) -> Iterator[None]:
+    """Record SIGINT, SIGTERM, and SIGHUP in `token` while the run executes, then restore.
+
+    The handler only appends the signal to the token; the run notices it at its next wait or
+    step, cleans up, and ends with exit code 128 plus the first signal's number. A SIGHUP the
+    parent process set to be ignored, as `nohup` does, stays ignored. Handlers can only be
+    installed from the main thread; anywhere else, nothing changes.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def record(signum: int, _frame: FrameType | None) -> None:
+        token.request(signum)  # State only: no I/O, no locks, no subprocesses.
+
+    previous: dict[signal.Signals, object] = {}
+    try:
+        for stop_signal in _STOP_SIGNALS:
+            current = signal.getsignal(stop_signal)
+            if stop_signal == signal.SIGHUP and current == signal.SIG_IGN:
+                continue
+            previous[stop_signal] = current
+            signal.signal(stop_signal, record)
+        yield
+    finally:
+        for stop_signal, handler in previous.items():
+            # `None` means a handler installed outside Python; the default is the closest match.
+            signal.signal(stop_signal, signal.SIG_DFL if handler is None else handler)  # type: ignore[arg-type]
 
 
 # ----------------------------------------------------------------------------------------------------

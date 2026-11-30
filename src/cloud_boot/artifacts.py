@@ -350,14 +350,6 @@ class RunWorkspace:
                 raise ValueError(f"artifact directory is not a real directory: {relative!r}")
         return current
 
-    def _prepare_path(self, relative: str) -> Path:
-        """Check `relative` and create its parent directories, ready for a new file."""
-        path = self.artifact_path(relative)
-        parent = PurePosixPath(relative).parent
-        if str(parent) != ".":
-            self.make_dirs(str(parent))
-        return path
-
     def open_new(self, relative: str) -> ArtifactStream:
         """Create a new 0600 text file for streaming, such as the serial console log.
 
@@ -394,6 +386,14 @@ class RunWorkspace:
         except OSError as e:
             raise ArtifactError("cannot create an artifact file", context={"path": relative}) from e
         return os.fdopen(descriptor, "wb")
+
+    def _prepare_path(self, relative: str) -> Path:
+        """Check `relative` and create its parent directories, ready for a new file."""
+        path = self.artifact_path(relative)
+        parent = PurePosixPath(relative).parent
+        if str(parent) != ".":
+            self.make_dirs(str(parent))
+        return path
 
     def write_bytes(self, relative: str, data: bytes) -> Path:
         """Write a new 0600 text file in one call, redacted, refusing to overwrite.

@@ -25,8 +25,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
-from .artifacts import ArtifactError, RunWorkspace, boot_directory
-from .assertions import AssertionResult, block_all, run_assertions
+from .artifacts import ArtifactError, RetentionPolicy, RunWorkspace, boot_directory
+from .assertions import AssertionResult, all_required_passed, block_all, run_assertions
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import ImageStore, VerifiedImage
 from .models import BootPlan, ImageSpec
@@ -34,14 +34,18 @@ from .process import Clock, CommandRunner, ProcessTimeoutError
 from .redact import Redactor
 from .report import (
     REPORT_FILENAME,
+    ArtifactReference,
     BootResult,
     FailureRecord,
     Outcome,
+    RetentionRecord,
     RunReportV1,
+    RunState,
     decide_outcome,
     image_identity,
     scenario_identity,
     seed_digests,
+    terminal_state,
     write_report,
 )
 from .scenario import LoadedScenario
@@ -271,13 +275,22 @@ class RunResult:
 # ----------------------------------------------------------------------------------------------------
 @dataclass(slots=True)
 class _RunState:
-    """What the run has learned so far, so a run that fails midway still reports it."""
+    """What the run is and has learned so far, so a run that fails midway still reports it.
 
+    The first four fields identify the run and never change; the rest grow as it proceeds.
+    """
+
+    loaded: LoadedScenario
+    workspace: RunWorkspace
+    started_at: datetime
+    started: float
+    lifecycle: RunState = RunState.CREATED
     image: VerifiedImage | None = None
     seed: SeedArtifact | None = None
     stop_reason: StopReason | None = None
     assertions: list[AssertionResult] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -385,23 +398,38 @@ def production_dependencies(
 
 # ----------------------------------------------------------------------------------------------------
 class RunCoordinator:
-    """Sequence one Milestone 0 run and always finish with cleanup and a consistent report.
+    """Sequence one run and always finish with cleanup and a consistent report.
 
     Every acquired resource registers its cleanup at once; cleanups run in reverse order from a
-    `finally` block. The report is written after cleanup, so its warnings include cleanup
-    problems, and its exit code is the one the CLI returns.
+    `finally` block. Each lifecycle transition appends an event and rewrites the report, so an
+    interrupted run leaves its last state behind. The final report is written after cleanup and
+    retention, so its warnings include cleanup problems, its artifact list matches what is left,
+    and its exit code is the one the CLI returns.
+
+    Args:
+        dependencies: The host adapters.
+        progress: Receives `(phase, message)` progress lines.
+        retention: What happens to sensitive artifacts when the run ends.
     """
 
-    def __init__(self, dependencies: RunDependencies, *, progress: Progress | None = None) -> None:
+    def __init__(
+        self,
+        dependencies: RunDependencies,
+        *,
+        progress: Progress | None = None,
+        retention: RetentionPolicy | None = None,
+    ) -> None:
         self._deps = dependencies
         self._progress = progress if progress is not None else (lambda _phase, _message: None)
+        self._retention = retention if retention is not None else RetentionPolicy()
 
     def run(self, loaded: LoadedScenario) -> RunResult:
         """Run the scenario's single boot and return its exit code and evidence location.
 
         A failure in preflight or while creating the run directory returns at once, with no run
-        directory and no report. After that, cleanup always runs and a report is always
-        attempted, and every declared assertion appears in it.
+        directory and no report. After that, every lifecycle transition is checkpointed,
+        cleanup always runs, the retention policy is applied, and a final report is always
+        attempted, with every declared assertion in it.
         """
         try:
             self._progress("preflight", "checking host commands and KVM access")
@@ -410,9 +438,9 @@ class RunCoordinator:
         except CloudBootError as e:
             return RunResult(e.exit_code, "error", None, None, e)
         self._progress("workspace", f"writing evidence to {workspace.path}")
-        started_at = self._deps.wall_clock()
-        started = self._deps.clock()
-        state = _RunState()
+        state = _RunState(loaded, workspace, self._deps.wall_clock(), self._deps.clock())
+        # Validation and preflight already happened, before the run directory existed.
+        self._checkpoint(state, RunState.PREFLIGHTED)
         failure: CloudBootError | None = None
         try:
             with contextlib.ExitStack() as cleanup:
@@ -430,8 +458,32 @@ class RunCoordinator:
                 boot=loaded.boots[0].name,
                 reason=f"not run: {failure.message}",
             )
-        state.warnings.extend(workspace.cleanup_transient())
-        return self._finish(loaded, workspace, state, failure, started_at, started)
+        passed = failure is None and all_required_passed(state.assertions)
+        state.removed, warnings = workspace.apply_retention(
+            keep_sensitive=self._retention.keeps_sensitive(passed=passed)
+        )
+        state.warnings.extend(warnings)
+        return self._finish(state, failure)
+
+    def _checkpoint(self, state: _RunState, lifecycle: RunState) -> None:
+        """Record a lifecycle transition: one event, then an unfinished report naming the state.
+
+        A checkpoint that cannot be written is a warning, not a reason to abandon a running VM;
+        the final report decides whether the run's evidence was persisted.
+        """
+        state.lifecycle = lifecycle
+        try:
+            state.workspace.append_event(
+                {
+                    "event": "state",
+                    "state": lifecycle.value,
+                    "at": self._deps.wall_clock().isoformat(),
+                    "elapsed_seconds": round(max(0.0, self._deps.clock() - state.started), 3),
+                }
+            )
+            write_report(state.workspace, self._build_report(state, failure=None))
+        except ArtifactError as e:
+            state.warnings.append(f"could not checkpoint {lifecycle.value}: {e.message}")
 
     def _execute(
         self,
@@ -452,6 +504,7 @@ class RunCoordinator:
         self._progress("image", f"resolving {scenario.image.release} {scenario.image.architecture}")
         image = deps.image_store.resolve(scenario.image)
         state.image = image
+        self._checkpoint(state, RunState.IMAGE_READY)
 
         self._progress("prepare", "creating the run key, seed media, and overlay")
         identity = deps.create_identity(
@@ -468,6 +521,7 @@ class RunCoordinator:
             disk_gib=scenario.resources.disk_gib,
             deadline=self._deadline_in(PREPARATION_TIMEOUT_SECONDS),
         )
+        self._checkpoint(state, RunState.RUN_PREPARED)
 
         boot_dir = boot_directory(1, plan.name)
         console = workspace.open_new(f"{boot_dir}/console.log")
@@ -490,11 +544,13 @@ class RunCoordinator:
         workspace.write_text_atomic(
             f"{boot_dir}/qemu-command.json", json.dumps(list(handle.argv), indent=2) + "\n"
         )
+        self._checkpoint(state, RunState.BOOTING)
 
         guest = deps.connect(identity, handle)
         self._progress("ssh", f"waiting for SSH on {handle.ssh_host}:{handle.ssh_port}")
         guest.wait_ready(deadline=run_deadline)
         session["ready"] = guest
+        self._checkpoint(state, RunState.SSH_READY)
         capped = _DeadlineSession(guest, run_deadline, deps.clock)
 
         self._progress("cloud-init", "waiting for cloud-init to finish")
@@ -506,7 +562,9 @@ class RunCoordinator:
                 phase=ErrorPhase.VM,
                 context={"timeout_seconds": scenario.timeout_seconds},
             ) from e
+        self._checkpoint(state, RunState.CLOUD_INIT_TERMINAL)
 
+        self._checkpoint(state, RunState.ASSERTING)
         self._progress("assertions", f"evaluating {len(plan.assertions)} assertions")
         state.assertions = run_assertions(plan.assertions, capped, boot=plan.name, clock=deps.clock)
         if deps.clock() > run_deadline:
@@ -549,6 +607,7 @@ class RunCoordinator:
         guest = session.get("ready")
         shutdown_requested = False
         if guest is not None:
+            self._checkpoint(state, RunState.COLLECTING)
             self._collect(guest, workspace, boot_dir, state)
             self._progress("shutdown", "asking the guest to power off")
             try:
@@ -556,6 +615,7 @@ class RunCoordinator:
                 shutdown_requested = True
             except CloudBootError as e:
                 state.warnings.append(f"guest shutdown request failed: {e.message}")
+        self._checkpoint(state, RunState.STOPPING)
         self._progress("shutdown", "stopping QEMU")
         # A guest that was never asked to power off will not, so give QemuBackend only its own
         # signal window: it then sends SIGTERM at once instead of waiting for the guest.
@@ -595,51 +655,35 @@ class RunCoordinator:
                 detail = result.stderr_tail(_WARNING_DETAIL_BYTES).strip()
                 state.warnings.append(f"could not collect {remote}: {detail or result.exit_status}")
 
-    def _finish(
-        self,
-        loaded: LoadedScenario,
-        workspace: RunWorkspace,
-        state: _RunState,
-        failure: CloudBootError | None,
-        started_at: datetime,
-        started: float,
-    ) -> RunResult:
-        """Decide the outcome, build the report, and write it; runs after every cleanup.
+    def _finish(self, state: _RunState, failure: CloudBootError | None) -> RunResult:
+        """Record the terminal state, then write the final report; runs after every cleanup.
 
-        The report lists every file the run left, except itself; `transient/` is already gone.
-        If the report model refuses the fields, the coordinator has a bug: the `ValidationError`
-        propagates and the CLI exits 10 without a report.
+        The final event carries the outcome and any failure record. The report then lists the
+        files actually left, after the retention policy ran. If the report model refuses the
+        fields, the coordinator has a bug: the `ValidationError` propagates and the CLI exits
+        10 with the last checkpoint still on disk.
         """
-        plan = loaded.boots[0]
+        workspace = state.workspace
         outcome, exit_code = decide_outcome(failure=failure, assertions=state.assertions)
-        artifacts = sorted(
-            workspace.relative(path)
-            for path in workspace.path.rglob("*")
-            if path.is_file() and not path.is_symlink() and path.name != REPORT_FILENAME
-        )
-        report = RunReportV1(
-            run_id=workspace.run_id,
-            scenario=scenario_identity(loaded),
-            image=image_identity(state.image) if state.image is not None else None,
-            started_at=started_at,
-            finished_at=self._deps.wall_clock(),
-            duration_seconds=max(0.0, self._deps.clock() - started),
-            outcome=outcome,
-            exit_code=exit_code,
-            boots=[
-                BootResult(
-                    name=plan.name,
-                    index=1,
-                    instance_id=plan.seed.instance_id,
-                    seed_digests=seed_digests(state.seed) if state.seed is not None else {},
-                    stop_reason=state.stop_reason,
-                    assertions=state.assertions,
-                )
-            ],
-            artifacts=artifacts,
-            warnings=state.warnings,
-            failure=FailureRecord.from_error(failure) if failure is not None else None,
-        )
+        state.lifecycle = terminal_state(failure)
+        try:
+            workspace.append_event(
+                {
+                    "event": "finished",
+                    "state": state.lifecycle.value,
+                    "at": self._deps.wall_clock().isoformat(),
+                    "outcome": outcome,
+                    "exit_code": exit_code,
+                    "failure": (
+                        FailureRecord.from_error(failure).model_dump(mode="json")
+                        if failure is not None
+                        else None
+                    ),
+                }
+            )
+        except ArtifactError as e:
+            state.warnings.append(f"could not record the final event: {e.message}")
+        report = self._build_report(state, failure=failure)
         self._progress("report", "writing the report")
         try:
             report_path = write_report(workspace, report)
@@ -656,4 +700,49 @@ class RunCoordinator:
         self._progress("report", f"{outcome} (exit code {exit_code})")
         return RunResult(
             exit_code, outcome, workspace.path, report_path, failure, tuple(state.assertions)
+        )
+
+    def _build_report(self, state: _RunState, *, failure: CloudBootError | None) -> RunReportV1:
+        """Build the report for the run's current state: unfinished, or terminal with an outcome.
+
+        The artifact list comes from the filesystem now, so it never names a removed file.
+        """
+        loaded, workspace = state.loaded, state.workspace
+        plan = loaded.boots[0]
+        finished = state.lifecycle.is_terminal
+        outcome: Outcome | None = None
+        exit_code: int | None = None
+        if finished:
+            outcome, exit_code = decide_outcome(failure=failure, assertions=state.assertions)
+        return RunReportV1(
+            run_id=workspace.run_id,
+            state=state.lifecycle,
+            scenario=scenario_identity(loaded),
+            image=image_identity(state.image) if state.image is not None else None,
+            started_at=state.started_at,
+            finished_at=self._deps.wall_clock() if finished else None,
+            duration_seconds=max(0.0, self._deps.clock() - state.started),
+            outcome=outcome,
+            exit_code=exit_code,
+            boots=[
+                BootResult(
+                    name=plan.name,
+                    index=1,
+                    instance_id=plan.seed.instance_id,
+                    seed_digests=seed_digests(state.seed) if state.seed is not None else {},
+                    stop_reason=state.stop_reason,
+                    assertions=state.assertions,
+                )
+            ],
+            artifacts=[
+                ArtifactReference(path=path, retention=retention)
+                for path, retention in workspace.artifact_references(exclude={REPORT_FILENAME})
+            ],
+            retention=RetentionRecord(
+                retain_sensitive_artifacts=self._retention.retain_sensitive,
+                cleanup=self._retention.cleanup_on_success,
+                removed=state.removed,
+            ),
+            warnings=list(state.warnings),
+            failure=FailureRecord.from_error(failure) if failure is not None and finished else None,
         )

@@ -21,9 +21,11 @@ from cloud_boot.errors import ErrorPhase, ExitCode
 from cloud_boot.image_store import VerifiedImage
 from cloud_boot.process import ProcessTimeoutError
 from cloud_boot.report import (
+    ArtifactReference,
     BootResult,
     FailureRecord,
     RunReportV1,
+    RunState,
     ScenarioIdentity,
     decide_outcome,
     image_identity,
@@ -70,6 +72,7 @@ def assertion(status: AssertionStatus = "passed", *, required: bool = True) -> A
 def report(**overrides: Any) -> RunReportV1:
     fields: dict[str, Any] = {
         "run_id": "20261107T190512Z-a1b2c3d4",
+        "state": RunState.COMPLETED,
         "scenario": ScenarioIdentity(
             name="basic-boot", source_path="/s.yaml", source_sha256="0" * 64
         ),
@@ -94,6 +97,16 @@ def report(**overrides: Any) -> RunReportV1:
         "failure": None,
     }
     fields.update(overrides)
+    if "state" not in overrides and fields["failure"] is not None:
+        # A failed run's state follows from its exit code, as in the coordinator.
+        code = fields["failure"].exit_code
+        fields["state"] = (
+            RunState.TIMED_OUT
+            if code == 8
+            else RunState.INTERRUPTED
+            if code in {129, 130, 143}
+            else RunState.FAILED
+        )
     return RunReportV1(**fields)
 
 
@@ -317,9 +330,10 @@ def test_decide_outcome_is_the_single_source_of_the_exit_code(
             "failure": FailureRecord.from_error(SshTransportError("unreachable")),
         },
         {"started_at": datetime(2026, 11, 7, 19, 5, 12)},  # naive: no timezone
-        {"artifacts": ["/var/tmp/console.log"]},
-        {"artifacts": ["../console.log"]},
-        {"artifacts": ["."]},
+        {"artifacts": [{"path": "/var/tmp/console.log", "retention": "durable"}]},
+        {"artifacts": [{"path": "../console.log", "retention": "durable"}]},
+        {"artifacts": [{"path": ".", "retention": "durable"}]},
+        {"artifacts": [{"path": "console.log", "retention": "secret"}]},
         {"duration_seconds": -1.0},
     ],
 )
@@ -423,7 +437,7 @@ def test_write_report_persists_portable_evidence(tmp_path: Path) -> None:
                     assertions=results,
                 )
             ],
-            artifacts=[run.relative(console)],
+            artifacts=[ArtifactReference(path=run.relative(console), retention="durable")],
         ),
     )
 
@@ -439,7 +453,7 @@ def test_write_report_persists_portable_evidence(tmp_path: Path) -> None:
     assert document["image"]["signature_authenticated"] is False
     assert document["boots"][0]["seed_digests"] == {"meta-data": "a" * 64, "user-data": "b" * 64}
     assert document["boots"][0]["assertions"][0]["status"] == "passed"
-    assert document["artifacts"] == ["boots/001-boot/console.log"]
+    assert document["artifacts"] == [{"path": "boots/001-boot/console.log", "retention": "durable"}]
     assert document["started_at"].startswith("2026-11-07T19:05:12")
     assert RunReportV1.model_validate(document) == RunReportV1.model_validate_json(path.read_text())
 

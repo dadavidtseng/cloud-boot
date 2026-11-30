@@ -284,11 +284,15 @@ def test_successful_run_exits_0_and_cleans_up_in_reverse_order(
     assert report["boots"][0]["stop_reason"] == "exited"
     assert [entry["status"] for entry in report["boots"][0]["assertions"]] == ["passed"] * 3
     assert report["artifacts"] == [
-        "boots/001-boot/cloud-init-output.log",
-        "boots/001-boot/cloud-init.log",
-        "boots/001-boot/console.log",
-        "boots/001-boot/qemu-command.json",
-        "boots/001-boot/qemu.stderr.log",
+        {"path": path, "retention": "durable"}
+        for path in (
+            "boots/001-boot/cloud-init-output.log",
+            "boots/001-boot/cloud-init.log",
+            "boots/001-boot/console.log",
+            "boots/001-boot/qemu-command.json",
+            "boots/001-boot/qemu.stderr.log",
+            "events.ndjson",
+        )
     ]
     assert harness.workspace is not None
     assert result.run_dir == harness.workspace.path

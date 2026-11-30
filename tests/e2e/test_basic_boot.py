@@ -90,6 +90,7 @@ def test_basic_boot_scenario_passes_under_kvm(tmp_path: Path) -> None:
     report = json.loads((run / "report.json").read_text())
     assert report["exit_code"] == 0, evidence
     assert report["outcome"] == "passed", evidence
+    assert report["state"] == "completed", evidence
     assertions = report["boots"][0]["assertions"]
     assert [(entry["id"], entry["status"]) for entry in assertions] == [
         ("cloud-init-done", "passed"),

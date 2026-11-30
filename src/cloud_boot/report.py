@@ -2,11 +2,15 @@
 # report.py
 # ----------------------------------------------------------------------------------------------------
 
-"""The minimal versioned run report and the single source of a run's exit code.
+"""The versioned run report, its lifecycle checkpoints, and the single source of a run's exit code.
 
 `decide_outcome` turns a run's failure and assertion results into its outcome and exit code;
 the CLI and the report both use it, so they cannot disagree. `RunReportV1` refuses to be built
 when its fields contradict each other, and `write_report` saves it atomically as `report.json`.
+
+The coordinator rewrites the report at every lifecycle transition, so an interrupted run still
+leaves a valid report naming the last state it reached. Until the state is terminal, the
+outcome, exit code, finish time, and failure are `null`.
 """
 
 # ----------------------------------------------------------------------------------------------------
@@ -14,12 +18,13 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, field_validator, model_validator
 
-from .artifacts import RunWorkspace
+from .artifacts import Retention, RunWorkspace
 from .assertions import AssertionResult, all_required_passed
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import VerifiedImage
@@ -30,16 +35,20 @@ from .vm import StopReason
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
     "REPORT_FILENAME",
+    "ArtifactReference",
     "BootResult",
     "FailureRecord",
     "ImageIdentity",
     "Outcome",
+    "RetentionRecord",
     "RunReportV1",
+    "RunState",
     "ScenarioIdentity",
     "decide_outcome",
     "image_identity",
     "scenario_identity",
     "seed_digests",
+    "terminal_state",
     "write_report",
 ]
 
@@ -49,6 +58,86 @@ REPORT_FILENAME = "report.json"
 # passed: every required assertion passed; failed: one was failed or blocked (exit 7);
 # error: a CloudBootError ended the run with its own exit code.
 type Outcome = Literal["passed", "failed", "error"]
+
+# Exit codes that mean a signal stopped the run.
+_SIGNAL_EXIT_CODES = frozenset({ExitCode.SIGHUP, ExitCode.SIGINT, ExitCode.SIGTERM})
+
+
+# ----------------------------------------------------------------------------------------------------
+class RunState(StrEnum):
+    """The last lifecycle state a run reached, in the order a run passes through them.
+
+    Validation and preflight happen before the run directory exists, so the first checkpoint
+    already records `PREFLIGHTED`. The last five are terminal; only they come with an outcome
+    and exit code. Values appear in `report.json` and `events.ndjson`, so renaming one is a
+    breaking change.
+
+    Attributes:
+        CREATED: The run directory exists.
+        VALIDATED: The scenario was validated.
+        PREFLIGHTED: Host commands and KVM access were checked.
+        IMAGE_READY: The base image is authenticated and cached.
+        RUN_PREPARED: The run key, seed media, and overlay exist.
+        BOOTING: QEMU was started.
+        SSH_READY: The guest accepts SSH.
+        CLOUD_INIT_TERMINAL: cloud-init reached a final status.
+        ASSERTING: Assertions are being checked.
+        COLLECTING: Guest logs are being copied.
+        STOPPING: The guest and QEMU are being stopped.
+        COMPLETED: The run finished; assertions may still have failed.
+        FAILED: An error ended the run.
+        TIMED_OUT: A time limit ended the run.
+        INTERRUPTED: A signal ended the run.
+        SKIPPED: A missing host capability meant the run did not execute.
+    """
+
+    CREATED = "created"
+    VALIDATED = "validated"
+    PREFLIGHTED = "preflighted"
+    IMAGE_READY = "image_ready"
+    RUN_PREPARED = "run_prepared"
+    BOOTING = "booting"
+    SSH_READY = "ssh_ready"
+    CLOUD_INIT_TERMINAL = "cloud_init_terminal"
+    ASSERTING = "asserting"
+    COLLECTING = "collecting"
+    STOPPING = "stopping"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    INTERRUPTED = "interrupted"
+    SKIPPED = "skipped"
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the run has ended in this state."""
+        return self in _TERMINAL_STATES
+
+
+_TERMINAL_STATES = frozenset(
+    {
+        RunState.COMPLETED,
+        RunState.FAILED,
+        RunState.TIMED_OUT,
+        RunState.INTERRUPTED,
+        RunState.SKIPPED,
+    }
+)
+
+
+# ----------------------------------------------------------------------------------------------------
+def terminal_state(failure: CloudBootError | None) -> RunState:
+    """Return the terminal state for a run that ended with `failure`, or completed without one."""
+    return RunState.COMPLETED if failure is None else _failure_state(failure.exit_code)
+
+
+def _failure_state(exit_code: int) -> RunState:
+    """Return the terminal state an error's exit code implies: timed out, interrupted, or failed."""
+    if exit_code == ExitCode.TIMEOUT:
+        return RunState.TIMED_OUT
+    if exit_code in _SIGNAL_EXIT_CODES:
+        return RunState.INTERRUPTED
+    return RunState.FAILED
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -160,40 +249,87 @@ class FailureRecord(_ReportModel):
 
 
 # ----------------------------------------------------------------------------------------------------
-class RunReportV1(_ReportModel):
-    """The minimal version-1 run report written as `report.json`.
+class ArtifactReference(_ReportModel):
+    """One file the run directory held when the report was written.
 
-    Construction fails if the outcome, exit code, failure, and assertion results disagree, so an
-    inconsistent report can never be written.
+    Attributes:
+        path: Run-relative path, never absolute or traversing.
+        retention: `durable` for redacted evidence that is kept, `sensitive` for seed media,
+            overlays, keys, and raw binaries that were never scanned for secrets.
+    """
+
+    path: str
+    retention: Retention
+
+    @field_validator("path")
+    @classmethod
+    def require_relative_path(cls, path: str) -> str:
+        """Keep artifact references portable: run-relative, never absolute or traversing."""
+        pure = PurePosixPath(path)
+        if not pure.parts or pure.is_absolute() or ".." in pure.parts:
+            raise ValueError(f"artifact paths must be run-relative: {path!r}")
+        return path
+
+
+# ----------------------------------------------------------------------------------------------------
+class RetentionRecord(_ReportModel):
+    """The sensitive-artifact policy the run used, and what it removed.
+
+    Attributes:
+        retain_sensitive_artifacts: `--retain-sensitive-artifacts` was given.
+        cleanup: `--cleanup` was given: retained sensitive files are kept only if the run
+            does not pass.
+        removed: Run-relative paths of sensitive files the policy deleted when the run ended;
+            empty until then.
+    """
+
+    retain_sensitive_artifacts: bool = False
+    cleanup: bool = False
+    removed: list[str] = []
+
+
+# ----------------------------------------------------------------------------------------------------
+class RunReportV1(_ReportModel):
+    """The version-1 run report written as `report.json`, at every checkpoint and at the end.
+
+    Construction fails if the fields disagree, so an inconsistent report can never be written.
+    Until `state` is terminal, `finished_at`, `outcome`, `exit_code`, and `failure` are `None`;
+    once it is, the state, outcome, exit code, failure, and assertion results must agree.
 
     Attributes:
         report_version: The report format version, always 1.
         run_id: The run ID, which is also the run directory's name.
+        state: The last lifecycle state the run reached.
         scenario: Which scenario ran.
-        image: The base image, or `None` if the run failed before resolving one.
+        image: The base image, or `None` if the run has not resolved one.
         started_at: Wall-clock start time.
-        finished_at: Wall-clock end time. The two are not checked against each other: the wall
-            clock may be adjusted during a run, which must not make the report unwritable.
-        duration_seconds: Elapsed time, measured on a monotonic clock.
-        outcome: `passed`, `failed`, or `error`.
-        exit_code: The exit code the run ends with.
+        finished_at: Wall-clock end time, or `None` while the run is unfinished. The two are not
+            checked against each other: the wall clock may be adjusted during a run, which must
+            not make the report unwritable.
+        duration_seconds: Elapsed time so far, measured on a monotonic clock.
+        outcome: `passed`, `failed`, or `error`; `None` while the run is unfinished.
+        exit_code: The exit code the run ends with; `None` while the run is unfinished.
         boots: One result per boot plan, in order.
-        artifacts: Run-relative paths of every file the run left, sorted, except the report.
+        artifacts: Every file in the run directory when the report was written, except the
+            report itself, sorted by path. Files the retention policy removed are not listed.
+        retention: The sensitive-artifact policy and what it removed.
         warnings: Problems that did not change the outcome, such as cleanup failures.
         failure: The error that ended the run, or `None`.
     """
 
     report_version: Literal[1] = 1
     run_id: str
+    state: RunState
     scenario: ScenarioIdentity
     image: ImageIdentity | None
     started_at: AwareDatetime
-    finished_at: AwareDatetime
+    finished_at: AwareDatetime | None
     duration_seconds: float
-    outcome: Outcome
-    exit_code: int
+    outcome: Outcome | None
+    exit_code: int | None
     boots: list[BootResult]
-    artifacts: list[str]
+    artifacts: list[ArtifactReference]
+    retention: RetentionRecord = RetentionRecord()
     warnings: list[str]
     failure: FailureRecord | None
 
@@ -205,28 +341,29 @@ class RunReportV1(_ReportModel):
             raise ValueError("duration must be finite and non-negative")
         return value
 
-    @field_validator("artifacts")
-    @classmethod
-    def require_relative_artifacts(cls, paths: list[str]) -> list[str]:
-        """Keep artifact references portable: run-relative, never absolute or traversing."""
-        for path in paths:
-            pure = PurePosixPath(path)
-            if not pure.parts or pure.is_absolute() or ".." in pure.parts:
-                raise ValueError(f"artifact paths must be run-relative: {path!r}")
-        return paths
-
     @model_validator(mode="after")
     def require_consistent_outcome(self) -> RunReportV1:
-        """Tie outcome, exit code, failure, and assertion results together.
+        """Tie state, outcome, exit code, failure, and assertion results together.
 
-        With a failure, the outcome is `error` and the exit code is the failure's. Without one,
-        the outcome is `passed` with exit code 0 when every required assertion passed, and
-        `failed` with exit code 7 otherwise.
+        An unfinished run has none of the end-of-run fields. A finished run with a failure has
+        outcome `error`, the failure's exit code, and the state that exit code implies; without
+        one, the state is `completed`, and the outcome is `passed` with exit code 0 when every
+        required assertion passed, and `failed` with exit code 7 otherwise.
         """
+        if not self.state.is_terminal:
+            if (self.finished_at, self.outcome, self.exit_code, self.failure) != (None,) * 4:
+                raise ValueError("an unfinished run has no finish time, outcome, or failure yet")
+            return self
+        if self.finished_at is None or self.outcome is None or self.exit_code is None:
+            raise ValueError("a finished run needs a finish time, outcome, and exit code")
         all_assertions = [result for boot in self.boots for result in boot.assertions]
         if self.failure is not None:
             if self.outcome != "error" or self.exit_code != self.failure.exit_code:
                 raise ValueError("a failed run must report outcome 'error' and the failure exit code")
+            if self.state not in {RunState.SKIPPED, _failure_state(self.exit_code)}:
+                raise ValueError(f"exit code {self.exit_code} contradicts state {self.state}")
+        elif self.state != RunState.COMPLETED:
+            raise ValueError(f"state {self.state} requires a failure record")
         elif self.outcome == "error":
             raise ValueError("outcome 'error' requires a failure record")
         elif self.outcome == "passed":
@@ -276,7 +413,7 @@ def scenario_identity(loaded: LoadedScenario) -> ScenarioIdentity:
 
 # ----------------------------------------------------------------------------------------------------
 def image_identity(image: VerifiedImage) -> ImageIdentity:
-    """Copy the verified image's identity, including that its signature was not authenticated."""
+    """Copy the verified image's identity, including how it was verified."""
     return ImageIdentity(
         digest=image.digest,
         size_bytes=image.size_bytes,

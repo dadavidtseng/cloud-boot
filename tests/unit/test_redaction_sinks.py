@@ -11,8 +11,9 @@ import base64
 import json
 import os
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -21,6 +22,7 @@ from cloud_boot.cli import _production_runner
 from cloud_boot.coordinator import RunCoordinator, _RunState, production_dependencies
 from cloud_boot.process import CommandRunner, CommandSpec, StreamSinks
 from cloud_boot.redact import REDACTED, Redactor
+from cloud_boot.scenario import LoadedScenario
 from cloud_boot.ssh import GuestResult
 
 SECRET = "s3cr3t-T0ken/with+chars"
@@ -296,7 +298,8 @@ def test_collected_guest_logs_are_staged_then_imported_redacted(
     )
     coordinator: Any = RunCoordinator(deps)
     guest = LeakyGuest()
-    state = _RunState()
+    # _collect only touches the workspace and warnings; the scenario is never read.
+    state = _RunState(cast(LoadedScenario, None), workspace, datetime.now(UTC), 0.0)
 
     coordinator._collect(guest, workspace, "boots/001-boot", state)
 

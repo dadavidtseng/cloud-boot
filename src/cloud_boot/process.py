@@ -17,6 +17,8 @@ Guarantees for every command:
   complete lines, plus the final fragment at EOF. Captures in `CommandResult` stay raw, because
   callers parse them; whatever is persisted from them goes through the artifact writers, which
   redact too.
+- Cancellable: with the run's `CancellationToken`, a termination signal stops new commands from
+  starting and makes waiting commands stop their process group and raise `CancelledError`.
 
 This layer reports what happened and does not interpret exit statuses. Callers decide what a
 status means and which cloud-boot phase and exit code it maps to.
@@ -45,6 +47,8 @@ __all__ = [
     "DEFAULT_ENV_ALLOWLIST",
     "DEFAULT_TIMEOUT_SECONDS",
     "ByteWriter",
+    "CancellationToken",
+    "CancelledError",
     "Clock",
     "CommandResult",
     "CommandRunner",
@@ -68,6 +72,8 @@ DEFAULT_TIMEOUT_SECONDS = 300.0
 # Short, because graceful shutdown happens earlier (the guest is first asked over SSH to power off),
 # so only children that are already past their deadline or being cleaned up ever receive signals.
 TERMINATION_GRACE_SECONDS = 2.0
+# How often a cancellable sleep checks for a signal.
+_CANCEL_POLL_SECONDS = 0.05
 
 # In-memory stdout/stderr capture per stream; live sinks still receive every byte.
 DEFAULT_CAPTURE_LIMIT_BYTES = 1024 * 1024
@@ -151,6 +157,110 @@ class ProcessTimeoutError(CloudBootError):
             exit_code=ExitCode.TIMEOUT,
         )
         self.result = result
+
+
+# ----------------------------------------------------------------------------------------------------
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"signal {signum}"
+
+
+# ----------------------------------------------------------------------------------------------------
+class CancelledError(CloudBootError):
+    """Work stopped because a termination signal asked cloud-boot to stop.
+
+    The exit code follows the shell convention of 128 plus the signal number: 129 for SIGHUP,
+    130 for SIGINT, and 143 for SIGTERM.
+
+    Args:
+        signum: The first signal received.
+        context: Diagnostics, such as the interrupted process's PID.
+        result: Output captured from a command that was stopped, if any.
+    """
+
+    signum: int
+    result: CommandResult | None
+
+    def __init__(
+        self,
+        signum: int,
+        *,
+        context: Mapping[str, object] | None = None,
+        result: CommandResult | None = None,
+    ) -> None:
+        super().__init__(
+            f"interrupted by {_signal_name(signum)}",
+            code="interrupted",
+            phase=ErrorPhase.INTERRUPT,
+            context=context,
+            exit_code=128 + signum,
+        )
+        self.signum = signum
+        self.result = result
+
+
+# ----------------------------------------------------------------------------------------------------
+class CancellationToken:
+    """Records termination signals so long waits can stop cleanly; safe to set from a handler.
+
+    A signal handler only calls `request`, which appends to a list: an atomic operation in
+    CPython that takes no lock, so it cannot deadlock against the code it interrupted. Every
+    reader polls, as the command runner's wait loop already does.
+
+    The first request asks the run to stop: waits outside cleanup abort, and cleanup still runs
+    normally. A second request escalates: waits abort even during cleanup, so QEMU is stopped
+    without waiting for the guest.
+    """
+
+    def __init__(self) -> None:
+        self._signals: list[int] = []
+        self._in_cleanup = False
+
+    def request(self, signum: int) -> None:
+        """Record a termination signal; the only method a signal handler may call."""
+        self._signals.append(signum)
+
+    @property
+    def signum(self) -> int | None:
+        """The first signal received, which decides the exit code; `None` if none arrived."""
+        signals = self._signals
+        return signals[0] if signals else None
+
+    @property
+    def requested(self) -> bool:
+        """Whether any termination signal arrived."""
+        return bool(self._signals)
+
+    @property
+    def escalated(self) -> bool:
+        """Whether a second signal arrived, asking to skip the orderly shutdown."""
+        return len(self._signals) >= 2
+
+    def enter_cleanup(self) -> None:
+        """Mark the start of cleanup: from now on, only an escalation aborts waits."""
+        self._in_cleanup = True
+
+    @property
+    def should_abort(self) -> bool:
+        """Whether the current wait should stop: any signal before cleanup, a second during it."""
+        return self.escalated or (self.requested and not self._in_cleanup)
+
+    def raise_if_aborted(self) -> None:
+        """Raise `CancelledError` if the current work should stop."""
+        signum = self.signum
+        if signum is not None and self.should_abort:
+            raise CancelledError(signum)
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep up to `seconds`, returning early once the current work should stop."""
+        end = time.monotonic() + seconds
+        while not self.should_abort:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(_CANCEL_POLL_SECONDS, remaining))
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -439,6 +549,15 @@ def _resolve_deadline(
 
 
 # ----------------------------------------------------------------------------------------------------
+# ----------------------------------------------------------------------------------------------------
+class _WaitAborted(Exception):
+    """Internal: a cancellable wait saw the cancellation token; `wait` turns it into an error."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
 class ManagedProcess:
     """A running child process: bounded waiting, process-group signals, and live output capture.
 
@@ -458,10 +577,12 @@ class ManagedProcess:
         sleeper: Sleeper,
         termination_grace_seconds: float,
         redactor: Redactor | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> None:
         self._process = process
         self.spec = spec
         self._redactor = redactor
+        self._cancellation = cancellation
         self._clock = clock
         self._sleeper = sleeper
         self._termination_grace_seconds = termination_grace_seconds
@@ -675,16 +796,21 @@ class ManagedProcess:
             stderr_dropped_bytes=self._stderr.dropped_bytes,
         )
 
-    def _wait_until(self, deadline: float) -> int | None:
+    def _wait_until(self, deadline: float, *, cancellable: bool = False) -> int | None:
         """Poll until the child exits or `deadline` passes; return its status, or `None` on timeout.
 
         Polls every 20 ms through the injected clock and sleeper rather than `Popen.wait`, which
-        uses real time, so tests can drive deadlines with a fake clock.
+        uses real time, so tests can drive deadlines with a fake clock. With `cancellable`, it
+        raises `_WaitAborted` once the cancellation token says to stop; a child that has
+        already exited is still reported, never aborted.
         """
         while True:
             returncode = self.poll()
             if returncode is not None:
                 return returncode
+            token = self._cancellation
+            if cancellable and token is not None and token.should_abort and token.signum:
+                raise _WaitAborted(token.signum)
             remaining = deadline - self._clock()
             if remaining <= 0:
                 return None
@@ -742,6 +868,8 @@ class ManagedProcess:
                 signalled, and `result` holds the output captured before it stopped, marked
                 `timed_out`. `context["survived_sigkill"]` is true when the child may still be
                 running.
+            CancelledError: If a termination signal asked the run to stop. The process group
+                has been stopped within the grace period first.
         """
         absolute = _resolve_deadline(
             timeout=timeout,
@@ -749,7 +877,10 @@ class ManagedProcess:
             clock=self._clock,
             default=DEFAULT_TIMEOUT_SECONDS,
         )
-        returncode = self._wait_until(absolute)
+        try:
+            returncode = self._wait_until(absolute, cancellable=True)
+        except _WaitAborted as e:
+            raise self._cancel(e.signum) from None
         if returncode is None:
             cleanup_deadline = (
                 absolute if deadline is not None else absolute + 2 * self._termination_grace_seconds
@@ -778,6 +909,17 @@ class ManagedProcess:
         cleanup_deadline = self._clock() + self._termination_grace_seconds
         return self._finish(returncode, join_deadline=cleanup_deadline)
 
+    def _cancel(self, signum: int) -> CancelledError:
+        """Stop the process group within twice the grace period; return the error to raise."""
+        survived_sigkill = False
+        try:
+            result: CommandResult | None = self.stop(timeout=2 * self._termination_grace_seconds)
+        except ProcessTimeoutError as e:
+            result, survived_sigkill = e.result, True
+        return CancelledError(
+            signum, context={"pid": self.pid, "survived_sigkill": survived_sigkill}, result=result
+        )
+
 
 # ----------------------------------------------------------------------------------------------------
 class CommandRunner:
@@ -794,6 +936,9 @@ class CommandRunner:
         termination_grace_seconds: Time a process group gets after SIGTERM before SIGKILL.
         redactor: The run's redactor. When set, every live sink receives redacted complete
             lines; `None` forwards output unchanged.
+        cancellation: The run's cancellation token. Once it says to stop, no new command starts
+            and every `wait` stops its process group and raises `CancelledError`; `stop`
+            always runs to completion.
     """
 
     def __init__(
@@ -805,6 +950,7 @@ class CommandRunner:
         default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         termination_grace_seconds: float = TERMINATION_GRACE_SECONDS,
         redactor: Redactor | None = None,
+        cancellation: CancellationToken | None = None,
     ) -> None:
         for value in (default_timeout_seconds, termination_grace_seconds):
             if not 0 < value < float("inf"):
@@ -815,6 +961,12 @@ class CommandRunner:
         self._default_timeout_seconds = default_timeout_seconds
         self._termination_grace_seconds = termination_grace_seconds
         self._redactor = redactor
+        self._cancellation = cancellation
+
+    @property
+    def cancellation(self) -> CancellationToken | None:
+        """The run's cancellation token, shared with adapters that wait without a process."""
+        return self._cancellation
 
     def _environment(self, spec: CommandSpec) -> dict[str, str]:
         """Build the child environment: allowlisted host variables, overridden by `spec.env`."""
@@ -829,7 +981,10 @@ class CommandRunner:
         Raises:
             ProcessStartError: If the OS cannot create the process, for example because the
                 program is missing or not executable.
+            CancelledError: If the run is stopping; no process is started.
         """
+        if self._cancellation is not None:
+            self._cancellation.raise_if_aborted()
         try:
             process = self._popen_factory(
                 list(spec.argv),
@@ -860,6 +1015,7 @@ class CommandRunner:
             sleeper=self._sleeper,
             termination_grace_seconds=self._termination_grace_seconds,
             redactor=self._redactor,
+            cancellation=self._cancellation,
         )
 
     def run(

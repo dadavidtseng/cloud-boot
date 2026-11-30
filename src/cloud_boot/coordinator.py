@@ -408,7 +408,8 @@ class RunCoordinator:
 
     Args:
         dependencies: The host adapters.
-        progress: Receives `(phase, message)` progress lines.
+        progress: Receives `(phase, message)` progress lines. Failing to write them never
+            affects the run.
         retention: What happens to sensitive artifacts when the run ends.
     """
 
@@ -420,8 +421,23 @@ class RunCoordinator:
         retention: RetentionPolicy | None = None,
     ) -> None:
         self._deps = dependencies
-        self._progress = progress if progress is not None else (lambda _phase, _message: None)
+        self._emit = progress if progress is not None else (lambda _phase, _message: None)
+        self._emit_failed = False
         self._retention = retention if retention is not None else RetentionPolicy()
+
+    def _progress(self, phase: str, message: str) -> None:
+        """Report progress; once writing it fails, stop trying and carry on with the run.
+
+        A closed stderr pipe (`cloud-boot run ... | head`) or a vanished terminal raises
+        `OSError` from the progress callback. That must never skip cleanup and leave QEMU
+        running, so the error ends presentation, not the run.
+        """
+        if self._emit_failed:
+            return
+        try:
+            self._emit(phase, message)
+        except OSError:
+            self._emit_failed = True
 
     def run(self, loaded: LoadedScenario) -> RunResult:
         """Run the scenario's single boot and return its exit code and evidence location.

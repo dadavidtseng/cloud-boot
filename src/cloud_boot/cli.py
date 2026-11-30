@@ -124,18 +124,44 @@ class _RedactingStream:
 
     `argparse` writes usage errors and help itself, and an error can quote an argument, so the
     parser gets these wrappers instead of the raw streams.
+
+    If the stream breaks, for example a closed pipe (`cloud-boot run ... | head`) or a vanished
+    terminal, further writes are dropped instead of raised: presentation stops, the run does
+    not. The broken descriptor is pointed at `/dev/null`, so Python's flush at exit cannot fail
+    and replace the run's exit code with 120.
     """
 
     def __init__(self, stream: _TextSink, redactor: Redactor) -> None:
         self._stream = stream
         self._redactor = redactor
+        self._broken = False
 
     def write(self, text: str) -> int:
-        self._stream.write(self._redactor.redact_text(text))
+        if not self._broken:
+            try:
+                self._stream.write(self._redactor.redact_text(text))
+            except OSError:
+                self._break()
         return len(text)
 
     def flush(self) -> None:
-        self._stream.flush()
+        if not self._broken:
+            try:
+                self._stream.flush()
+            except OSError:
+                self._break()
+
+    def _break(self) -> None:
+        self._broken = True
+        try:
+            descriptor = self._stream.fileno()  # type: ignore[attr-defined]
+        except (AttributeError, OSError, ValueError):
+            return  # Not a real file, such as a test's StringIO; nothing flushes it at exit.
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, descriptor)
+        finally:
+            os.close(devnull)
 
 
 # ----------------------------------------------------------------------------------------------------

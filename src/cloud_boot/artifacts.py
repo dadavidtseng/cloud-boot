@@ -25,11 +25,13 @@ import os
 import secrets
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import BufferedWriter
 from pathlib import Path, PurePosixPath
 from types import TracebackType
+from typing import Literal
 
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .redact import RedactingLineSink, Redactor
@@ -41,6 +43,8 @@ __all__ = [
     "TRANSIENT_DIRNAME",
     "ArtifactError",
     "ArtifactStream",
+    "Retention",
+    "RetentionPolicy",
     "RunWorkspace",
     "boot_directory",
     "new_run_id",
@@ -59,6 +63,9 @@ _RUN_ID_ATTEMPTS = 3
 
 type WallClock = Callable[[], datetime]
 type TokenFactory = Callable[[], str]
+# durable: redacted evidence that outlives the run. sensitive: seed media, overlays, keys, and
+# raw binaries, which may hold secrets and are removed when the run ends unless retained.
+type Retention = Literal["durable", "sensitive"]
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -166,6 +173,27 @@ class ArtifactStream:
         _traceback: TracebackType | None,
     ) -> None:
         self.close()
+
+
+# ----------------------------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class RetentionPolicy:
+    """What happens to sensitive artifacts when a run ends.
+
+    By default they are removed, even after a failure. `retain_sensitive` keeps them for
+    debugging; with `cleanup_on_success` as well, they are kept only if the run does not pass.
+
+    Attributes:
+        retain_sensitive: Keep sensitive artifacts (`--retain-sensitive-artifacts`).
+        cleanup_on_success: Remove them anyway after a passing run (`--cleanup`).
+    """
+
+    retain_sensitive: bool = False
+    cleanup_on_success: bool = False
+
+    def keeps_sensitive(self, *, passed: bool) -> bool:
+        """Return whether a run that `passed`, or did not, keeps its sensitive artifacts."""
+        return self.retain_sensitive and not (self.cleanup_on_success and passed)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -506,6 +534,52 @@ class RunWorkspace:
         with contextlib.suppress(FileNotFoundError):
             staged.unlink()
         return self.artifact_path(relative)
+
+    def artifact_references(self, *, exclude: Collection[str] = ()) -> list[tuple[str, Retention]]:
+        """List every regular file in the run directory now, with its retention class.
+
+        Built from the filesystem each time, so a report never lists a file that is already
+        gone. Files in `transient/` and raw binaries are sensitive; everything else is durable
+        evidence. Symlinks are never listed.
+
+        Args:
+            exclude: Run-relative paths to leave out, such as the report being written.
+        """
+        references: list[tuple[str, Retention]] = []
+        for path in self._path.rglob("*"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            relative = self.relative(path)
+            if relative in exclude:
+                continue
+            references.append((relative, self._retention_of(relative)))
+        return sorted(references)
+
+    def _retention_of(self, relative: str) -> Retention:
+        in_transient = PurePosixPath(relative).parts[0] == TRANSIENT_DIRNAME
+        return "sensitive" if in_transient or relative in self._sensitive else "durable"
+
+    def apply_retention(self, *, keep_sensitive: bool) -> tuple[list[str], list[str]]:
+        """Remove sensitive artifacts unless they are kept; return what was removed, and warnings.
+
+        Removes raw binaries outside `transient/`, then `transient/` itself. The removed list
+        holds only files that were present and are now gone, so it never overstates. Failures
+        are warnings, never raised, so they cannot replace the run's primary outcome.
+        """
+        if keep_sensitive:
+            return [], []
+        present = [path for path, kind in self.artifact_references() if kind == "sensitive"]
+        warnings: list[str] = []
+        for relative in sorted(self._sensitive):
+            try:
+                (self._path / relative).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                warnings.append(f"could not remove {relative}: {e}")
+        warnings.extend(self.cleanup_transient())
+        removed = [path for path in present if not (self._path / path).exists()]
+        return removed, warnings
 
     def cleanup_transient(self) -> list[str]:
         """Delete `transient/` with its seed media, overlay, and keys; keep all other evidence.

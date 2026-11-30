@@ -17,6 +17,12 @@ reference is for contributors and includes private members.
 .. automodule:: cloud_boot.process
 ```
 
+## Secret redaction
+
+```{eval-rst}
+.. automodule:: cloud_boot.redact
+```
+
 ## Scenario model
 
 ```{eval-rst}

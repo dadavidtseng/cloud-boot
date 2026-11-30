@@ -43,7 +43,7 @@ from urllib.request import Request, urlopen
 
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .models import ImageSpec
-from .process import Clock, CommandRunner, CommandSpec, tail_text
+from .process import CancellationToken, Clock, CommandRunner, CommandSpec, tail_text
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = ["ImageStore", "ImageStoreError", "VerifiedImage"]
@@ -223,6 +223,9 @@ class ImageStore:
         retry_attempts: Total download attempts per URL, including the first.
         retry_base_seconds: First backoff delay; doubles on each attempt.
         resolve_timeout_seconds: Budget for one `resolve` call.
+        cancellation: The run's cancellation token; every wait checks it, so a termination
+            signal stops a lock wait, hash, or download promptly with `CancelledError`.
+            Defaults to the command runner's token.
 
     Raises:
         ValueError: A limit, retry setting, or timeout is out of range.
@@ -246,6 +249,7 @@ class ImageStore:
         retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
         retry_base_seconds: float = 0.5,
         resolve_timeout_seconds: float = DEFAULT_RESOLVE_TIMEOUT_SECONDS,
+        cancellation: CancellationToken | None = None,
     ) -> None:
         if min(max_image_bytes, max_checksums_bytes, max_signature_bytes, chunk_size) <= 0:
             raise ValueError("image, checksum, and signature limits and chunk size must be positive")
@@ -259,6 +263,9 @@ class ImageStore:
         self.cache_dir = Path(cache_dir)
         self._downloader = downloader or self._urllib_downloader
         self._command_runner = command_runner or CommandRunner()
+        self._cancellation = (
+            cancellation if cancellation is not None else self._command_runner.cancellation
+        )
         self._trusted_keyring = Path(trusted_keyring).absolute()
         self._wall_clock = wall_clock
         self._monotonic = monotonic
@@ -314,7 +321,16 @@ class ImageStore:
             ) from e
 
     def _require_time_left(self, deadline: float, operation: str) -> float:
-        """Return seconds left before `deadline`, or raise a timeout naming `operation`."""
+        """Return seconds left before `deadline`, or raise a timeout naming `operation`.
+
+        Every wait loop calls this, so it is also where a termination signal is noticed.
+
+        Raises:
+            CancelledError: A termination signal asked the run to stop.
+            ImageStoreError: The deadline passed (exit code 8).
+        """
+        if self._cancellation is not None:
+            self._cancellation.raise_if_aborted()
         remaining = deadline - self._monotonic()
         if remaining <= 0:
             raise ImageStoreError(f"timed out during {operation}", exit_code=ExitCode.TIMEOUT)
@@ -789,7 +805,9 @@ class ImageStore:
                 if message is None:
                     return
                 if isinstance(message, Exception):
-                    if isinstance(message, ImageStoreError):
+                    # Expected failures keep their own code, including a cancellation the
+                    # producer noticed first.
+                    if isinstance(message, CloudBootError):
                         raise message
                     raise ImageStoreError(
                         "failed while downloading image data", context={"url": url}

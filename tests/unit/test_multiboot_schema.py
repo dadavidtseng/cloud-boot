@@ -259,7 +259,7 @@ def test_shorthand_names_repeated_assertion_ids_at_the_top_level(tmp_path: Path)
         (("name: changed-instance", "name: Changed"), "$.boots[1].name"),
         (("instance_id: cloud-boot-002", "instance_id: ''"), "$.boots[1].seed.instance_id"),
         (
-            ("type: file\n        path: /var/tmp/second-boot", "type: dns\n        path: x"),
+            ("type: file\n        path: /var/tmp/second-boot", "type: smtp\n        path: x"),
             "$.boots[1].assertions[0]",
         ),
     ],

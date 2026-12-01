@@ -385,5 +385,18 @@ def test_default_registry_handles_every_assertion_type() -> None:
         for name in typing.get_args(model.model_fields["type"].annotation)
     }
 
-    assert type_names == {"cloud-init-status", "file", "package-installed"}
+    assert type_names == {
+        "cloud-init-status",
+        "datasource",
+        "stage",
+        "file",
+        "directory",
+        "user",
+        "package-installed",
+        "service",
+        "command",
+        "network-interface",
+        "dns",
+        "route",
+    }
     assert set(default_registry()._evaluators) == type_names

@@ -328,7 +328,7 @@ def test_rejects_unknown_fault_type_at_its_location(tmp_path: Path) -> None:
 def test_rejects_unsupported_assertion_with_precise_location(tmp_path: Path) -> None:
     source = write_scenario(
         tmp_path,
-        VALID_SCENARIO.replace("type: package-installed", "type: service"),
+        VALID_SCENARIO.replace("type: package-installed", "type: smtp"),
     )
 
     with pytest.raises(ScenarioValidationError) as raised:

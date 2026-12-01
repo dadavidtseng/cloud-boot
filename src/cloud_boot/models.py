@@ -15,12 +15,14 @@ turn `"2"` into 2 or `yes` into True. `ScenarioV1` is the user-facing scenario s
 # ----------------------------------------------------------------------------------------------------
 from __future__ import annotations
 
+import ipaddress
 from enum import StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -35,19 +37,25 @@ from pydantic import (
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
     "MAX_BOOTS",
+    "MAX_COMMAND_SCRIPT_BYTES",
     "MAX_PAYLOAD_BYTES",
     "SHORTHAND_BOOT_NAME",
     "AssertionSpec",
     "BootPlan",
     "CloudInitStatusAssertion",
+    "CommandAssertion",
     "ConfigFileV1",
     "ConfigSource",
+    "DatasourceAssertion",
+    "DirectoryAssertion",
+    "DnsAssertion",
     "EmptyInstanceId",
     "FileAssertion",
     "ImageSpec",
     "InvalidSeedContent",
     "MalformedCloudConfig",
     "MissingMetaData",
+    "NetworkInterfaceAssertion",
     "NetworkMode",
     "NoCloudFault",
     "OversizedInput",
@@ -55,8 +63,12 @@ __all__ = [
     "PayloadSpec",
     "ResolvedConfig",
     "ResourceSpec",
+    "RouteAssertion",
     "ScenarioV1",
     "SeedSpec",
+    "ServiceAssertion",
+    "StageAssertion",
+    "UserAssertion",
 ]
 
 # Names that may end up in paths, QEMU arguments, or reports, such as scenario, boot, and
@@ -74,6 +86,9 @@ MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 # The name the single-boot shorthand gives its one boot.
 SHORTHAND_BOOT_NAME = "boot"
 
+# The largest command assertion script, as UTF-8; it travels as one SSH argument.
+MAX_COMMAND_SCRIPT_BYTES = 16 * 1024
+
 # The whole run's time limit: 1 second to 1 hour. Assertions have their own, shorter limit.
 type PositiveTimeout = Annotated[StrictInt, Field(ge=1, le=3600)]
 # Guest hardware limits, shared by scenarios and configuration so both reject the same values.
@@ -88,6 +103,12 @@ type NetworkMode = Literal["nat"]
 # starting and ending with a letter or digit. The 253-character total is checked separately.
 _HOSTNAME_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _HOSTNAME_PATTERN = rf"^{_HOSTNAME_LABEL}(?:\.{_HOSTNAME_LABEL})*$"
+
+# A user or group name as Debian's adduser accepts it by default: a lowercase letter or
+# underscore, then lowercase letters, digits, underscores, or hyphens.
+type PosixName = Annotated[
+    StrictStr, Field(min_length=1, max_length=32, pattern=r"^[a-z_][a-z0-9_-]*$")
+]
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -265,6 +286,28 @@ class CloudInitStatusAssertion(AssertionBase):
 
 
 # ----------------------------------------------------------------------------------------------------
+def _validate_guest_path(value: str) -> str:
+    """Require an absolute guest path without NUL bytes or `..` components.
+
+    Rejecting `..` keeps the reported path the one that was checked. It is not a security
+    boundary: checks run with sudo and may read any guest file.
+    """
+    path = PurePosixPath(value)
+
+    if "\x00" in value:
+        raise ValueError("guest path must not contain a NUL byte")
+    if not path.is_absolute():
+        raise ValueError("guest path must be absolute")
+    if ".." in path.parts:
+        raise ValueError("guest path must not contain parent traversal")
+    return value
+
+
+# An absolute path in the guest; see `_validate_guest_path`.
+type GuestPath = Annotated[StrictStr, AfterValidator(_validate_guest_path)]
+
+
+# ----------------------------------------------------------------------------------------------------
 class FileAssertion(AssertionBase):
     """Require a guest file to exist, optionally containing some text, or to be absent.
 
@@ -273,27 +316,9 @@ class FileAssertion(AssertionBase):
     """
 
     type: Literal["file"]
-    path: StrictStr
+    path: GuestPath
     exists: StrictBool = True
     content_contains: StrictStr | None = None
-
-    @field_validator("path")
-    @classmethod
-    def validate_guest_path(cls, value: str) -> str:
-        """Require an absolute guest path without NUL bytes or `..` components.
-
-        Rejecting `..` keeps the reported path the one that was checked. It is not a security
-        boundary: checks run with sudo and may read any guest file.
-        """
-        path = PurePosixPath(value)
-
-        if "\x00" in value:
-            raise ValueError("guest path must not contain a NUL byte")
-        if not path.is_absolute():
-            raise ValueError("guest path must be absolute")
-        if ".." in path.parts:
-            raise ValueError("guest path must not contain parent traversal")
-        return value
 
     @model_validator(mode="after")
     def validate_content_expectation(self) -> FileAssertion:
@@ -319,10 +344,232 @@ class PackageInstalledAssertion(AssertionBase):
 
 
 # ----------------------------------------------------------------------------------------------------
+class DatasourceAssertion(AssertionBase):
+    """Require cloud-init to have used a given datasource, as `cloud-init status` reports it.
+
+    `expected` is compared case-insensitively, since cloud-init reports `nocloud` for the
+    `NoCloud` datasource. A guest whose seed was not used reports `none` or nothing.
+    """
+
+    type: Literal["datasource"]
+    expected: Annotated[StrictStr, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9-]+$")] = (
+        "nocloud"
+    )
+
+
+# ----------------------------------------------------------------------------------------------------
+class StageAssertion(AssertionBase):
+    """Require one cloud-init boot stage to have ended a certain way.
+
+    The stages are the ones cloud-init records in `/run/cloud-init/status.json`. `done` means
+    the stage finished without errors, `error` that it reported at least one error, and
+    `not-run` that it never started, as when cloud-init found no datasource.
+    """
+
+    type: Literal["stage"]
+    stage: Literal["init-local", "init", "modules-config", "modules-final"]
+    expected: Literal["done", "error", "not-run"] = "done"
+
+
+# ----------------------------------------------------------------------------------------------------
+class DirectoryAssertion(AssertionBase):
+    """Require a guest path to be a directory, or to be absent."""
+
+    type: Literal["directory"]
+    path: GuestPath
+    exists: StrictBool = True
+
+
+# ----------------------------------------------------------------------------------------------------
+class UserAssertion(AssertionBase):
+    """Require a guest user account to exist, optionally with a shell and group memberships.
+
+    `groups` must each include the user, which may belong to others too. A user expected to be
+    absent cannot also name a shell or groups.
+    """
+
+    type: Literal["user"]
+    name: PosixName
+    exists: StrictBool = True
+    shell: GuestPath | None = None
+    groups: list[PosixName] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_absent_user(self) -> UserAssertion:
+        """Reject shell or group expectations for a user expected to be absent."""
+        if not self.exists and (self.shell is not None or self.groups):
+            raise ValueError("shell and groups cannot be used when exists is false")
+        return self
+
+
+# ----------------------------------------------------------------------------------------------------
+class ServiceAssertion(AssertionBase):
+    """Require a systemd unit to be in an active state, and optionally enabled or not.
+
+    `name` is a unit name such as `ssh.service` or `ssh`; systemd adds `.service` when the
+    suffix is missing. A unit systemd does not know fails the check.
+    """
+
+    type: Literal["service"]
+    name: Annotated[
+        StrictStr,
+        Field(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_][A-Za-z0-9:_.@-]*$"),
+    ]
+    active: Literal["active", "inactive", "failed"] = "active"
+    enabled: StrictBool | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+class CommandAssertion(AssertionBase):
+    """Run a script in the guest and check its exit status and, optionally, its output.
+
+    The script runs with `sh` as the SSH user (use `sudo -n` inside it for root), with stdin
+    from `/dev/null`. It is passed to the guest as one argument, never through a host shell.
+    `stdout_contains` and `stderr_contains` are plain substring matches. Output appears in the
+    report only as a bounded, redacted tail.
+    """
+
+    type: Literal["command"]
+    script: Annotated[StrictStr, Field(min_length=1, max_length=MAX_COMMAND_SCRIPT_BYTES)]
+    exit_code: Annotated[StrictInt, Field(ge=0, le=255)] = 0
+    stdout_contains: StrictStr | None = None
+    stderr_contains: StrictStr | None = None
+
+    @field_validator("script")
+    @classmethod
+    def validate_script(cls, value: str) -> str:
+        """Reject NUL bytes, which no shell argument can carry, and oversized UTF-8."""
+        if "\x00" in value:
+            raise ValueError("script must not contain a NUL byte")
+        if len(value.encode("utf-8")) > MAX_COMMAND_SCRIPT_BYTES:
+            raise ValueError(f"script must be at most {MAX_COMMAND_SCRIPT_BYTES} bytes as UTF-8")
+        return value
+
+
+# ----------------------------------------------------------------------------------------------------
+class NetworkInterfaceAssertion(AssertionBase):
+    """Require a guest network interface to exist in a link state, optionally with an address.
+
+    `state` is the kernel's operational state. `address` is an exact address with its prefix
+    length, such as `10.0.2.15/24`; `network`, such as `10.0.2.0/24`, accepts any address
+    inside it. Both may be IPv4 or IPv6.
+    """
+
+    type: Literal["network-interface"]
+    interface: Annotated[
+        StrictStr, Field(min_length=1, max_length=15, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]*$")
+    ]
+    state: Literal["up", "down"] = "up"
+    address: StrictStr | None = None
+    network: StrictStr | None = None
+
+    @field_validator("address")
+    @classmethod
+    def validate_address(cls, value: str | None) -> str | None:
+        """Require an address with a prefix length, and normalize it."""
+        if value is None:
+            return None
+        if "/" not in value:
+            raise ValueError("address needs a prefix length, such as 10.0.2.15/24")
+        return str(ipaddress.ip_interface(value))
+
+    @field_validator("network")
+    @classmethod
+    def validate_network(cls, value: str | None) -> str | None:
+        """Require a network without host bits, and normalize it."""
+        return None if value is None else str(ipaddress.ip_network(value))
+
+
+# ----------------------------------------------------------------------------------------------------
+class DnsAssertion(AssertionBase):
+    """Require a host name to resolve in the guest, optionally to an address, or not to resolve.
+
+    Resolution uses the guest's own resolver configuration through `getent ahosts`, so
+    `/etc/hosts` counts. `address` must be among the answers.
+    """
+
+    type: Literal["dns"]
+    name: Annotated[StrictStr, Field(min_length=1, max_length=253, pattern=_HOSTNAME_PATTERN)]
+    resolves: StrictBool = True
+    address: StrictStr | None = None
+
+    @field_validator("address")
+    @classmethod
+    def validate_address(cls, value: str | None) -> str | None:
+        """Require an IP address, and normalize it."""
+        return None if value is None else str(ipaddress.ip_address(value))
+
+    @model_validator(mode="after")
+    def validate_unresolved(self) -> DnsAssertion:
+        """Reject an expected address for a name expected not to resolve."""
+        if not self.resolves and self.address is not None:
+            raise ValueError("address cannot be used when resolves is false")
+        return self
+
+
+# ----------------------------------------------------------------------------------------------------
+class RouteAssertion(AssertionBase):
+    """Require a route in the guest's main routing table.
+
+    `destination` is `default` (the IPv4 default route), `default6`, or a network such as
+    `10.0.2.0/24`. `via` and `dev` narrow the match to a gateway and an outgoing interface.
+    """
+
+    type: Literal["route"]
+    destination: StrictStr
+    via: StrictStr | None = None
+    dev: (
+        Annotated[
+            StrictStr, Field(min_length=1, max_length=15, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]*$")
+        ]
+        | None
+    ) = None
+
+    @field_validator("destination")
+    @classmethod
+    def validate_destination(cls, value: str) -> str:
+        """Accept `default`, `default6`, or a network, normalized."""
+        return value if value in ("default", "default6") else str(ipaddress.ip_network(value))
+
+    @field_validator("via")
+    @classmethod
+    def validate_via(cls, value: str | None) -> str | None:
+        """Require an IP address, and normalize it."""
+        return None if value is None else str(ipaddress.ip_address(value))
+
+    @property
+    def family(self) -> Literal[4, 6]:
+        """The IP version of the route, from its destination."""
+        if self.destination == "default":
+            return 4
+        if self.destination == "default6":
+            return 6
+        return 6 if ipaddress.ip_network(self.destination).version == 6 else 4
+
+    @model_validator(mode="after")
+    def validate_family(self) -> RouteAssertion:
+        """Reject a gateway of a different IP version than the destination."""
+        if self.via is not None and ipaddress.ip_address(self.via).version != self.family:
+            raise ValueError("via must be the same IP version as destination")
+        return self
+
+
+# ----------------------------------------------------------------------------------------------------
 # One scenario assertion. Pydantic picks the class from the `type` field, so a mistake is
 # reported against that one class instead of against every possible assertion type.
 type AssertionSpec = Annotated[
-    CloudInitStatusAssertion | FileAssertion | PackageInstalledAssertion,
+    CloudInitStatusAssertion
+    | DatasourceAssertion
+    | StageAssertion
+    | FileAssertion
+    | DirectoryAssertion
+    | UserAssertion
+    | PackageInstalledAssertion
+    | ServiceAssertion
+    | CommandAssertion
+    | NetworkInterfaceAssertion
+    | DnsAssertion
+    | RouteAssertion,
     Field(discriminator="type"),
 ]
 

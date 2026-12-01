@@ -113,7 +113,7 @@ def report(**overrides: Any) -> RunReportV1:
 def test_create_allocates_a_private_uniquely_named_run_directory(tmp_path: Path) -> None:
     run = workspace(tmp_path)
 
-    assert run.path == tmp_path / "runs" / "20261107T190512Z-a1b2c3d4"
+    assert run.path == tmp_path / "20261107T190512Z-a1b2c3d4"
     assert run.run_id == "20261107T190512Z-a1b2c3d4"
     assert mode(run.path) == 0o700
     assert mode(run.transient_dir) == 0o700
@@ -122,7 +122,7 @@ def test_create_allocates_a_private_uniquely_named_run_directory(tmp_path: Path)
 
 
 def test_create_retries_name_collisions_and_then_gives_up(tmp_path: Path) -> None:
-    (tmp_path / "runs" / "20261107T190512Z-taken").mkdir(parents=True)
+    (tmp_path / "20261107T190512Z-taken").mkdir(parents=True)
 
     run = RunWorkspace.create(
         tmp_path, wall_clock=lambda: STARTED, token_factory=tokens("taken", "fresh")
@@ -134,15 +134,23 @@ def test_create_retries_name_collisions_and_then_gives_up(tmp_path: Path) -> Non
     assert raised.value.exit_code == ExitCode.REPORT
 
 
-def test_create_refuses_a_symlinked_runs_directory(tmp_path: Path) -> None:
+def test_the_chosen_artifact_directory_may_be_a_symlink_to_a_directory(tmp_path: Path) -> None:
+    # The user picks artifact_dir, for example a link to a bigger disk; cloud-boot follows it.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    (tmp_path / "root").mkdir()
-    (tmp_path / "root" / "runs").symlink_to(elsewhere)
+    (tmp_path / "runs").symlink_to(elsewhere)
 
-    with pytest.raises(ArtifactError, match="real directory"):
-        workspace(tmp_path / "root")
-    assert list(elsewhere.iterdir()) == []
+    run = workspace(tmp_path / "runs")
+
+    assert run.path.parent == tmp_path / "runs"
+    assert (elsewhere / run.run_id).is_dir()
+
+
+def test_create_refuses_an_artifact_directory_that_is_a_file(tmp_path: Path) -> None:
+    (tmp_path / "runs").write_text("not a directory")
+
+    with pytest.raises(ArtifactError, match="artifact directory"):
+        workspace(tmp_path / "runs")
 
 
 def test_create_reports_a_failed_chmod_as_an_artifact_error(

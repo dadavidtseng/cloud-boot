@@ -54,7 +54,7 @@ from .artifacts import RetentionPolicy
 from .coordinator import (
     RunCoordinator,
     RunResult,
-    default_artifact_root,
+    default_artifact_dir,
     default_cache_dir,
     production_dependencies,
 )
@@ -394,7 +394,7 @@ def _production_runner(progress: Progress, environ: Mapping[str, str], context: 
     """
     dependencies = production_dependencies(
         cache_dir=default_cache_dir(environ),
-        artifact_root=default_artifact_root(environ),
+        artifact_dir=default_artifact_dir(environ),
         redactor=context.redactor,
         cancellation=context.cancellation,
     )
@@ -613,7 +613,7 @@ def _skipped(failure: CloudBootError, console: _Console, skip_unavailable_host: 
 def _production_host_checks(environ: Mapping[str, str]) -> Sequence[CheckResult]:
     """Check this host against the cache and artifact directories a run would use."""
     return check_host(
-        cache_dir=default_cache_dir(environ), artifact_root=default_artifact_root(environ)
+        cache_dir=default_cache_dir(environ), artifact_dir=default_artifact_dir(environ)
     )
 
 

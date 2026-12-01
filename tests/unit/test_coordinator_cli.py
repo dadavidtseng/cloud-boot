@@ -23,7 +23,7 @@ from cloud_boot.coordinator import (
     HostUnavailableError,
     RunCoordinator,
     RunResult,
-    default_artifact_root,
+    default_artifact_dir,
     default_cache_dir,
 )
 from cloud_boot.errors import ErrorPhase, ExitCode
@@ -338,9 +338,9 @@ def test_default_directories_follow_xdg_and_ignore_relative_values() -> None:
     relative = {"HOME": "/home/u", "XDG_CACHE_HOME": "cache", "XDG_STATE_HOME": ""}
 
     assert default_cache_dir(absolute) == Path("/xdg/cache/cloud-boot")
-    assert default_artifact_root(absolute) == Path("/xdg/state/cloud-boot")
+    assert default_artifact_dir(absolute) == Path("/xdg/state/cloud-boot/runs")
     assert default_cache_dir(relative) == Path("/home/u/.cache/cloud-boot")
-    assert default_artifact_root(relative) == Path("/home/u/.local/state/cloud-boot")
+    assert default_artifact_dir(relative) == Path("/home/u/.local/state/cloud-boot/runs")
 
 
 def run_cli(argv: list[str], **kwargs: Any) -> tuple[int, str, str]:

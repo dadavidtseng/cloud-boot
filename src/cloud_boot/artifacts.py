@@ -4,7 +4,7 @@
 
 """Run workspace: a private, contained directory for one run's evidence and transient assets.
 
-Each run gets `<artifact root>/runs/<run ID>/`, mode 0700. Evidence (the report, console logs,
+Each run gets `<artifact dir>/<run ID>/`, mode 0700. Evidence (the report, console logs,
 the QEMU command line, collected guest logs) stays; `transient/` holds what only the run needs
 (seed media, the overlay, the SSH key pair, known hosts) and is removed when the run ends.
 Every path is checked to stay inside the run directory without crossing a symlink.
@@ -39,7 +39,6 @@ from .redact import RedactingLineSink, Redactor
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
     "EVENTS_FILENAME",
-    "RUNS_DIRNAME",
     "TRANSIENT_DIRNAME",
     "ArtifactError",
     "ArtifactStream",
@@ -51,7 +50,6 @@ __all__ = [
 ]
 
 # ----------------------------------------------------------------------------------------------------
-RUNS_DIRNAME = "runs"
 # Seed media, overlays, keys, and known hosts live here and are removed after collection.
 TRANSIENT_DIRNAME = "transient"
 # Durable state transitions and failure records, one redacted JSON object per line.
@@ -198,7 +196,7 @@ class RetentionPolicy:
 
 # ----------------------------------------------------------------------------------------------------
 class RunWorkspace:
-    """One run's directory under `<artifact root>/runs/`, with mode 0700 throughout.
+    """One run's directory, `<artifact dir>/<run ID>/`, with mode 0700 throughout.
 
     Every path handed out stays inside the run directory and has no symlink components, so a
     planted link cannot redirect a write elsewhere. Files are created 0600 and never overwrite an
@@ -220,7 +218,7 @@ class RunWorkspace:
     @classmethod
     def create(
         cls,
-        artifact_root: str | Path,
+        artifact_dir: str | Path,
         *,
         wall_clock: WallClock = lambda: datetime.now(UTC),
         token_factory: TokenFactory = lambda: secrets.token_hex(4),
@@ -228,28 +226,29 @@ class RunWorkspace:
     ) -> RunWorkspace:
         """Allocate a new, uniquely named run directory and its `transient/` subdirectory.
 
-        `artifact_root` itself may be a symlink, for example to another disk; everything cloud-boot
-        creates below it must be a real directory.
+        `artifact_dir` is the user's choice, so it may be a symlink to a directory, for example
+        on another disk; everything cloud-boot creates below it must be a real directory.
 
         Args:
-            artifact_root: Where `runs/` lives; created if missing.
+            artifact_dir: The directory that holds the run directories; created if missing.
             wall_clock: Source of the run ID's timestamp.
             token_factory: Source of the run ID's random suffix.
             redactor: The run's redactor, shared with every other destination.
 
         Raises:
-            ArtifactError: If the runs directory is unusable or no unique name could be created.
+            ArtifactError: If the artifact directory is unusable or no unique name could be
+                created.
         """
-        runs = Path(artifact_root) / RUNS_DIRNAME
+        runs = Path(artifact_dir)
         try:
             runs.mkdir(mode=_DIRECTORY_MODE, parents=True, exist_ok=True)
         except OSError as e:
             raise ArtifactError(
-                "cannot create the runs directory", context={"path": str(runs)}
+                "cannot create the artifact directory", context={"path": str(runs)}
             ) from e
-        if runs.is_symlink() or not runs.is_dir():
+        if not runs.is_dir():
             raise ArtifactError(
-                "the runs directory must be a real directory", context={"path": str(runs)}
+                "the artifact directory is not a directory", context={"path": str(runs)}
             )
         for _ in range(_RUN_ID_ATTEMPTS):
             # os.mkdir claims the name atomically; a clash means the token repeated, so draw again.

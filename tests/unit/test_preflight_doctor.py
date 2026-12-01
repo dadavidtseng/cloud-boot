@@ -71,7 +71,7 @@ def host(tmp_path: Path, **overrides: Any) -> tuple[CheckResult, ...]:
     kvm.touch()
     facts: dict[str, Any] = {
         "cache_dir": tmp_path / "cache" / "cloud-boot",
-        "artifact_root": tmp_path / "state" / "cloud-boot",
+        "artifact_dir": tmp_path / "state" / "cloud-boot",
         "trusted_keyring": keyring,
         "runner": ProbeRunner(),
         "kvm_device": kvm,
@@ -429,11 +429,11 @@ def test_production_preflight_checks_the_runs_own_directories(
         return ()
 
     monkeypatch.setattr("cloud_boot.coordinator.check_host", fake_check_host)
-    deps = production_dependencies(cache_dir=tmp_path / "c", artifact_root=tmp_path / "a")
+    deps = production_dependencies(cache_dir=tmp_path / "c", artifact_dir=tmp_path / "a")
 
     deps.preflight()
 
-    assert (seen["cache_dir"], seen["artifact_root"]) == (tmp_path / "c", tmp_path / "a")
+    assert (seen["cache_dir"], seen["artifact_dir"]) == (tmp_path / "c", tmp_path / "a")
     assert isinstance(seen["runner"], CommandRunner)
 
 

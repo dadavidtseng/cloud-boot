@@ -79,7 +79,7 @@ __all__ = [
     "RunTimeoutError",
     "UnexpectedRunError",
     "VmBackend",
-    "default_artifact_root",
+    "default_artifact_dir",
     "default_cache_dir",
     "production_dependencies",
 ]
@@ -307,9 +307,9 @@ def default_cache_dir(environ: Mapping[str, str]) -> Path:
 
 
 # ----------------------------------------------------------------------------------------------------
-def default_artifact_root(environ: Mapping[str, str]) -> Path:
-    """Return `$XDG_STATE_HOME/cloud-boot`, falling back to `~/.local/state/cloud-boot`."""
-    return _xdg_base(environ, "XDG_STATE_HOME", Path(".local") / "state") / "cloud-boot"
+def default_artifact_dir(environ: Mapping[str, str]) -> Path:
+    """Return `$XDG_STATE_HOME/cloud-boot/runs`, falling back to `~/.local/state/cloud-boot/runs`."""
+    return _xdg_base(environ, "XDG_STATE_HOME", Path(".local") / "state") / "cloud-boot" / "runs"
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -328,7 +328,7 @@ def _xdg_base(environ: Mapping[str, str], variable: str, fallback: Path) -> Path
 def production_dependencies(
     *,
     cache_dir: Path,
-    artifact_root: Path,
+    artifact_dir: Path,
     redactor: Redactor | None = None,
     cancellation: CancellationToken | None = None,
 ) -> RunDependencies:
@@ -346,9 +346,9 @@ def production_dependencies(
     sleeper = cancellation.sleep if cancellation is not None else time.sleep
     return RunDependencies(
         preflight=lambda: require_host(
-            check_host(cache_dir=cache_dir, artifact_root=artifact_root, runner=host)
+            check_host(cache_dir=cache_dir, artifact_dir=artifact_dir, runner=host)
         ),
-        create_workspace=lambda: RunWorkspace.create(artifact_root, redactor=redactor),
+        create_workspace=lambda: RunWorkspace.create(artifact_dir, redactor=redactor),
         image_store=ImageStore(cache_dir, command_runner=host),
         create_identity=lambda directory, deadline: create_access_identity(
             host, directory, deadline=deadline

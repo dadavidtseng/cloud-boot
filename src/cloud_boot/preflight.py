@@ -149,7 +149,7 @@ class HostUnavailableError(CloudBootError):
 def check_host(
     *,
     cache_dir: Path,
-    artifact_root: Path,
+    artifact_dir: Path,
     trusted_keyring: Path = DEFAULT_TRUSTED_KEYRING,
     runner: CommandRunner | None = None,
     kvm_device: Path = KVM_DEVICE,
@@ -166,7 +166,7 @@ def check_host(
 
     Args:
         cache_dir: Where images are cached; it may not exist yet.
-        artifact_root: Where run directories go; it may not exist yet.
+        artifact_dir: Where run directories go; it may not exist yet.
         trusted_keyring: The keyring that authenticates Ubuntu's image manifests.
         runner: Runs the KVM probe; defaults to a new `CommandRunner`.
         kvm_device: The KVM device node.
@@ -187,7 +187,7 @@ def check_host(
     results.append(_check_keyring(trusted_keyring, access))
     for label, directory, minimum in (
         ("cache", cache_dir, MIN_CACHE_FREE_BYTES),
-        ("artifact", artifact_root, MIN_ARTIFACT_FREE_BYTES),
+        ("artifact", artifact_dir, MIN_ARTIFACT_FREE_BYTES),
     ):
         writable = _check_writable(label, directory, access)
         results.append(writable)

@@ -259,7 +259,7 @@ def test_without_a_redactor_writers_store_text_unchanged(tmp_path: Path) -> None
 
 def test_production_wiring_shares_the_cli_redactor(tmp_path: Path, redactor: Redactor) -> None:
     deps = production_dependencies(
-        cache_dir=tmp_path / "cache", artifact_root=tmp_path / "artifacts", redactor=redactor
+        cache_dir=tmp_path / "cache", artifact_dir=tmp_path / "artifacts", redactor=redactor
     )
     workspace = deps.create_workspace()
     image_store: Any = deps.image_store
@@ -296,7 +296,7 @@ def test_collected_guest_logs_are_staged_then_imported_redacted(
     tmp_path: Path, redactor: Redactor, workspace: RunWorkspace
 ) -> None:
     deps = production_dependencies(
-        cache_dir=tmp_path / "cache", artifact_root=tmp_path / "artifacts", redactor=redactor
+        cache_dir=tmp_path / "cache", artifact_dir=tmp_path / "artifacts", redactor=redactor
     )
     coordinator: Any = RunCoordinator(deps)
     guest = LeakyGuest()

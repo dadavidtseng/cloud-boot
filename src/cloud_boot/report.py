@@ -313,6 +313,9 @@ class RunReportV1(_ReportModel):
         boots: One result per boot plan, in order.
         artifacts: Every file in the run directory when the report was written, except the
             report itself, sorted by path. Files the retention policy removed are not listed.
+        configuration: Every effective setting with the source it came from (`default`,
+            `user`, `project`, `scenario`, or `cli`), without credentials; `None` when the run
+            was started without a resolved configuration.
         retention: The sensitive-artifact policy and what it removed.
         warnings: Problems that did not change the outcome, such as cleanup failures.
         failure: The error that ended the run, or `None`.
@@ -330,6 +333,7 @@ class RunReportV1(_ReportModel):
     exit_code: int | None
     boots: list[BootResult]
     artifacts: list[ArtifactReference]
+    configuration: dict[str, JsonValue] | None = None
     retention: RetentionRecord = RetentionRecord()
     warnings: list[str]
     failure: FailureRecord | None

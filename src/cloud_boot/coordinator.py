@@ -24,10 +24,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+from pydantic import JsonValue
+
 from .artifacts import ArtifactError, RetentionPolicy, RunWorkspace, boot_directory
 from .assertions import AssertionResult, all_required_passed, block_all, run_assertions
+from .config import default_artifact_dir, default_cache_dir
 from .errors import CloudBootError, ErrorPhase, ExitCode
-from .image_store import ImageStore, VerifiedImage
+from .image_store import DEFAULT_BASE_URL, DEFAULT_TRUSTED_KEYRING, ImageStore, VerifiedImage
 from .models import BootPlan, ImageSpec
 from .preflight import HostUnavailableError, check_host, require_host
 from .process import (
@@ -58,6 +61,7 @@ from .scenario import LoadedScenario
 from .seed import SeedArtifact, build_seed
 from .ssh import AccessIdentity, GuestResult, SshTransport, create_access_identity
 from .vm import (
+    DEFAULT_QEMU_BINARY,
     DEFAULT_TERMINATION_SECONDS,
     DiskArtifact,
     QemuBackend,
@@ -91,6 +95,8 @@ PREPARATION_TIMEOUT_SECONDS = 60.0  # Each of the run key and the overlay.
 COLLECTION_TIMEOUT_SECONDS = 30.0
 SHUTDOWN_REQUEST_TIMEOUT_SECONDS = 30.0
 STOP_TIMEOUT_SECONDS = 60.0
+# The effective configuration, written once at the start of a run.
+RESOLVED_CONFIG_FILENAME = "resolved-config.redacted.json"
 # After a second signal, how long QEMU gets after SIGTERM before SIGKILL.
 ESCALATION_GRACE_SECONDS = 2.0
 _ESCALATION_POLL_SECONDS = 0.05
@@ -301,36 +307,15 @@ class _DeadlineSession:
 
 
 # ----------------------------------------------------------------------------------------------------
-def default_cache_dir(environ: Mapping[str, str]) -> Path:
-    """Return `$XDG_CACHE_HOME/cloud-boot`, falling back to `~/.cache/cloud-boot`."""
-    return _xdg_base(environ, "XDG_CACHE_HOME", Path(".cache")) / "cloud-boot"
-
-
-# ----------------------------------------------------------------------------------------------------
-def default_artifact_dir(environ: Mapping[str, str]) -> Path:
-    """Return `$XDG_STATE_HOME/cloud-boot/runs`, falling back to `~/.local/state/cloud-boot/runs`."""
-    return _xdg_base(environ, "XDG_STATE_HOME", Path(".local") / "state") / "cloud-boot" / "runs"
-
-
-# ----------------------------------------------------------------------------------------------------
-def _xdg_base(environ: Mapping[str, str], variable: str, fallback: Path) -> Path:
-    """Return the XDG base directory in `variable`, or `fallback` under the home directory.
-
-    An empty or relative value is ignored, as the XDG specification requires.
-    """
-    value = environ.get(variable, "")
-    if value and Path(value).is_absolute():
-        return Path(value)
-    return Path(environ.get("HOME") or Path.home()) / fallback
-
-
-# ----------------------------------------------------------------------------------------------------
 def production_dependencies(
     *,
     cache_dir: Path,
     artifact_dir: Path,
     redactor: Redactor | None = None,
     cancellation: CancellationToken | None = None,
+    qemu_binary: str = DEFAULT_QEMU_BINARY,
+    image_base_url: str = DEFAULT_BASE_URL,
+    trusted_keyring: Path = DEFAULT_TRUSTED_KEYRING,
 ) -> RunDependencies:
     """Wire the real host adapters: image cache, QEMU, SSH, and the run workspace.
 
@@ -340,23 +325,32 @@ def production_dependencies(
     runner and the workspace share the run's one `redactor`, so live process output and every
     artifact are redacted before they are written. The runner, the image cache, and the SSH
     retry backoff share the run's `cancellation` token, so a termination signal stops every
-    wait promptly.
+    wait promptly. `qemu_binary`, `image_base_url`, and `trusted_keyring` come from the
+    resolved configuration, and preflight checks the same binary and keyring the run uses.
     """
     host = CommandRunner(redactor=redactor, cancellation=cancellation)
     sleeper = cancellation.sleep if cancellation is not None else time.sleep
     return RunDependencies(
         preflight=lambda: require_host(
-            check_host(cache_dir=cache_dir, artifact_dir=artifact_dir, runner=host)
+            check_host(
+                cache_dir=cache_dir,
+                artifact_dir=artifact_dir,
+                trusted_keyring=trusted_keyring,
+                qemu_binary=qemu_binary,
+                runner=host,
+            )
         ),
         create_workspace=lambda: RunWorkspace.create(artifact_dir, redactor=redactor),
-        image_store=ImageStore(cache_dir, command_runner=host),
+        image_store=ImageStore(
+            cache_dir, command_runner=host, base_url=image_base_url, trusted_keyring=trusted_keyring
+        ),
         create_identity=lambda directory, deadline: create_access_identity(
             host, directory, deadline=deadline
         ),
         build_seed=lambda plan, key, scenario_dir, output_dir: build_seed(
             plan, ssh_public_key=key, scenario_dir=scenario_dir, output_dir=output_dir
         ),
-        vm_backend=QemuBackend(host),
+        vm_backend=QemuBackend(host, qemu_binary=qemu_binary),
         connect=lambda identity, handle: SshTransport(
             host, identity, host=handle.ssh_host, port=handle.ssh_port, sleeper=sleeper
         ),
@@ -384,6 +378,10 @@ class RunCoordinator:
             affects the run.
         retention: What happens to sensitive artifacts when the run ends.
         cancellation: The run's cancellation token, shared with the adapters.
+        ssh_seconds: How long to wait for the guest to accept SSH, within the run limit;
+            `None` waits up to the run limit.
+        configuration: The effective configuration and the source of each value, recorded
+            in the report and in `resolved-config.redacted.json`.
     """
 
     def __init__(
@@ -393,12 +391,16 @@ class RunCoordinator:
         progress: Progress | None = None,
         retention: RetentionPolicy | None = None,
         cancellation: CancellationToken | None = None,
+        ssh_seconds: float | None = None,
+        configuration: Mapping[str, JsonValue] | None = None,
     ) -> None:
         self._deps = dependencies
         self._emit = progress if progress is not None else (lambda _phase, _message: None)
         self._emit_failed = False
         self._retention = retention if retention is not None else RetentionPolicy()
         self._cancellation = cancellation
+        self._ssh_seconds = ssh_seconds
+        self._configuration = dict(configuration) if configuration is not None else None
 
     def run(self, loaded: LoadedScenario) -> RunResult:
         """Run the scenario's single boot and return its exit code and evidence location.
@@ -416,6 +418,11 @@ class RunCoordinator:
             return RunResult(e.exit_code, "error", None, None, e)
         self._progress("workspace", f"writing evidence to {workspace.path}")
         state = _RunState(loaded, workspace, self._deps.wall_clock(), self._deps.clock())
+        if self._configuration is not None:
+            try:
+                workspace.write_json_atomic(RESOLVED_CONFIG_FILENAME, self._configuration)
+            except ArtifactError as e:
+                state.warnings.append(f"could not save the configuration: {e.message}")
         # Validation and preflight already happened, before the run directory existed.
         self._checkpoint(state, RunState.PREFLIGHTED)
         failure: CloudBootError | None = None
@@ -561,7 +568,10 @@ class RunCoordinator:
 
         guest = deps.connect(identity, handle)
         self._progress("ssh", f"waiting for SSH on {handle.ssh_host}:{handle.ssh_port}")
-        guest.wait_ready(deadline=run_deadline)
+        ssh_deadline = run_deadline
+        if self._ssh_seconds is not None:
+            ssh_deadline = min(run_deadline, deps.clock() + self._ssh_seconds)
+        guest.wait_ready(deadline=ssh_deadline)
         session["ready"] = guest
         self._advance(state, RunState.SSH_READY)
         capped = _DeadlineSession(guest, run_deadline, deps.clock)
@@ -811,6 +821,7 @@ class RunCoordinator:
                 ArtifactReference(path=path, retention=retention)
                 for path, retention in workspace.artifact_references(exclude={REPORT_FILENAME})
             ],
+            configuration=self._configuration,
             retention=RetentionRecord(
                 retain_sensitive_artifacts=self._retention.retain_sensitive,
                 cleanup=self._retention.cleanup_on_success,

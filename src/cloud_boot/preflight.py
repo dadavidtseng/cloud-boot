@@ -151,6 +151,7 @@ def check_host(
     cache_dir: Path,
     artifact_dir: Path,
     trusted_keyring: Path = DEFAULT_TRUSTED_KEYRING,
+    qemu_binary: str = "qemu-system-x86_64",
     runner: CommandRunner | None = None,
     kvm_device: Path = KVM_DEVICE,
     which: Callable[[str], str | None] = shutil.which,
@@ -168,6 +169,8 @@ def check_host(
         cache_dir: Where images are cached; it may not exist yet.
         artifact_dir: Where run directories go; it may not exist yet.
         trusted_keyring: The keyring that authenticates Ubuntu's image manifests.
+        qemu_binary: The QEMU the run will use: a command name or a path. It is what
+            `command:qemu-system-x86_64` checks and what the KVM probe starts.
         runner: Runs the KVM probe; defaults to a new `CommandRunner`.
         kvm_device: The KVM device node.
         which: Finds a command on `PATH`.
@@ -177,7 +180,9 @@ def check_host(
         machine: The CPU architecture, like `platform.machine`.
     """
     results = [_check_platform(system(), machine())]
-    commands = {name: which(name) for name in _COMMANDS}
+    # The configured QEMU is looked up under the standard name, so results keep stable names.
+    lookup = {name: qemu_binary if name == "qemu-system-x86_64" else name for name in _COMMANDS}
+    commands = {name: which(lookup[name]) for name in _COMMANDS}
     results.extend(_check_command(name, path) for name, path in commands.items())
     device = _check_kvm_device(kvm_device, access)
     results.append(device)

@@ -2,24 +2,29 @@
 # models.py
 # ----------------------------------------------------------------------------------------------------
 
-"""The scenario schema: what a valid scenario YAML file looks like, as Pydantic models.
+"""The scenario and configuration schemas, as Pydantic models.
 
-These models only describe and validate data; `scenario.py` reads the YAML and payload files.
-Every field uses a strict type, so a value of the wrong type is rejected instead of coerced:
-YAML and Pydantic would otherwise silently turn `"2"` into 2 or `yes` into True.
-`ScenarioV1` is the user-facing schema and `BootPlan` the normalized form the runner consumes.
+These models only describe and validate data; `scenario.py` reads the YAML and payload files,
+and `config.py` reads the TOML configuration files. Every field uses a strict type, so a value
+of the wrong type is rejected instead of coerced: YAML and Pydantic would otherwise silently
+turn `"2"` into 2 or `yes` into True. `ScenarioV1` is the user-facing scenario schema and
+`BootPlan` the normalized form the runner consumes; `ConfigFileV1` is one configuration file and
+`ResolvedConfig` the merged result, with the source of every value.
 """
 
 # ----------------------------------------------------------------------------------------------------
 from __future__ import annotations
 
-from pathlib import PurePosixPath, PureWindowsPath
+from enum import StrEnum
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     StrictBool,
     StrictInt,
     StrictStr,
@@ -32,11 +37,14 @@ __all__ = [
     "AssertionSpec",
     "BootPlan",
     "CloudInitStatusAssertion",
+    "ConfigFileV1",
+    "ConfigSource",
     "FileAssertion",
     "ImageSpec",
     "NetworkMode",
     "PackageInstalledAssertion",
     "PayloadSpec",
+    "ResolvedConfig",
     "ResourceSpec",
     "ScenarioV1",
     "SeedSpec",
@@ -52,6 +60,9 @@ type Identifier = Annotated[
 
 # The whole run's time limit: 1 second to 1 hour. Assertions have their own, shorter limit.
 type PositiveTimeout = Annotated[StrictInt, Field(ge=1, le=3600)]
+# Guest hardware limits, shared by scenarios and configuration so both reject the same values.
+type CpuCount = Annotated[StrictInt, Field(ge=1, le=16)]
+type MemoryMiB = Annotated[StrictInt, Field(ge=512, le=32768)]
 
 # The guest's network mode, shared with the VM backend so both change together; Task 22
 # adds "restricted".
@@ -103,8 +114,8 @@ class ResourceSpec(StrictModel):
     virtual size of the Noble cloud image, which an overlay must not be smaller than.
     """
 
-    cpus: Annotated[StrictInt, Field(ge=1, le=16)] = 2
-    memory_mib: Annotated[StrictInt, Field(ge=512, le=32768)] = 2048
+    cpus: CpuCount = 2
+    memory_mib: MemoryMiB = 2048
     disk_gib: Annotated[StrictInt, Field(ge=4, le=128)] = 8
 
 
@@ -351,3 +362,156 @@ class ScenarioV1(StrictModel):
     def to_boot_plan(self) -> BootPlan:
         """Convert this single-boot scenario into its one `BootPlan`, named `boot`."""
         return BootPlan(name="boot", seed=self.seed, assertions=self.assertions)
+
+
+# ----------------------------------------------------------------------------------------------------
+def _require_https_url(value: str | None) -> str | None:
+    """Accept only an `https://` URL with a host, and no query or fragment."""
+    if value is None:
+        return value
+    parts = urlsplit(value)
+    if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment:
+        raise ValueError("must be an https:// URL with a host and no query or fragment")
+    return value
+
+
+# ----------------------------------------------------------------------------------------------------
+class ConfigSource(StrEnum):
+    """Where an effective configuration value came from, lowest precedence first.
+
+    Values appear in `report.json`, so renaming one is a breaking change.
+
+    Attributes:
+        DEFAULT: Built into cloud-boot.
+        USER: The user configuration file, `$XDG_CONFIG_HOME/cloud-boot/config.toml`.
+        PROJECT: The nearest `cloud-boot.toml` above the scenario.
+        SCENARIO: The scenario file itself.
+        CLI: A command-line option.
+    """
+
+    DEFAULT = "default"
+    USER = "user"
+    PROJECT = "project"
+    SCENARIO = "scenario"
+    CLI = "cli"
+
+
+# ----------------------------------------------------------------------------------------------------
+class _ConfigSection(StrictModel):
+    """Base for a configuration file section: every key optional, unset meaning "no opinion"."""
+
+
+# ----------------------------------------------------------------------------------------------------
+class ConfigPaths(_ConfigSection):
+    """`[paths]`: where images are cached and where run directories are written.
+
+    A relative path is relative to the directory of the file that sets it.
+    """
+
+    cache_dir: Annotated[StrictStr, Field(min_length=1)] | None = None
+    artifact_dir: Annotated[StrictStr, Field(min_length=1)] | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+class ConfigQemu(_ConfigSection):
+    """`[qemu]`: the emulator, and guest hardware for scenarios that do not set their own.
+
+    `binary` is a command name looked up on `PATH`, or a path containing `/`.
+    """
+
+    binary: Annotated[StrictStr, Field(min_length=1)] | None = None
+    memory_mib: MemoryMiB | None = None
+    cpus: CpuCount | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+class ConfigTimeouts(_ConfigSection):
+    """`[timeouts]`: the run limit for scenarios that do not set one, and the SSH wait.
+
+    `ssh_seconds` caps how long the run waits for the guest to accept SSH, within the run limit.
+    """
+
+    run_seconds: PositiveTimeout | None = None
+    ssh_seconds: PositiveTimeout | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+class ConfigImages(_ConfigSection):
+    """`[images]`: where the Ubuntu image comes from, and the keyring that authenticates it."""
+
+    base_url: Annotated[StrictStr, Field(min_length=1)] | None = None
+    trusted_keyring: Annotated[StrictStr, Field(min_length=1)] | None = None
+
+    _check_base_url = field_validator("base_url")(_require_https_url)
+
+
+# ----------------------------------------------------------------------------------------------------
+class ConfigFileV1(StrictModel):
+    """One version 1 configuration file: a user `config.toml` or a project `cloud-boot.toml`.
+
+    Every key except `config_version` is optional; a key that is left out takes its value from
+    a lower-precedence source instead of erasing it.
+
+    Attributes:
+        config_version: Schema version; must be 1.
+        paths: Cache and artifact directories.
+        qemu: Emulator and default guest hardware.
+        timeouts: Default run limit and the SSH wait.
+        images: Image source and trusted keyring.
+    """
+
+    config_version: Literal[1]
+    paths: ConfigPaths = Field(default_factory=ConfigPaths)
+    qemu: ConfigQemu = Field(default_factory=ConfigQemu)
+    timeouts: ConfigTimeouts = Field(default_factory=ConfigTimeouts)
+    images: ConfigImages = Field(default_factory=ConfigImages)
+
+
+# ----------------------------------------------------------------------------------------------------
+class ResolvedConfig(StrictModel):
+    """The effective configuration for one run, and the source of every value.
+
+    Attributes:
+        cache_dir: Where images are cached.
+        artifact_dir: The directory that holds the run directories.
+        qemu_binary: The QEMU system emulator: a command name or an absolute path.
+        memory_mib: Guest memory for this run.
+        cpus: Guest CPU count for this run.
+        run_seconds: The run's time limit.
+        ssh_seconds: How long to wait for SSH, within the run limit; `None` waits up to it.
+        image_base_url: Directory holding the image, `SHA256SUMS`, and its signature.
+        trusted_keyring: Keyring that authenticates `SHA256SUMS`.
+        sources: For every field above, the source its value came from.
+    """
+
+    cache_dir: Path
+    artifact_dir: Path
+    qemu_binary: Annotated[StrictStr, Field(min_length=1)]
+    memory_mib: MemoryMiB
+    cpus: CpuCount
+    run_seconds: PositiveTimeout
+    ssh_seconds: PositiveTimeout | None
+    image_base_url: Annotated[StrictStr, Field(min_length=1)]
+    trusted_keyring: Path
+    sources: dict[str, ConfigSource]
+
+    _check_base_url = field_validator("image_base_url")(_require_https_url)
+
+    def report_values(self) -> dict[str, dict[str, JsonValue]]:
+        """Return every value with its source, as JSON-ready data that holds no credentials.
+
+        A base URL with `user:password@` keeps its host but loses the credentials.
+        """
+        url = urlsplit(self.image_base_url)
+        if url.username is not None or url.password is not None:
+            host = url.hostname or ""
+            netloc = f"{host}:{url.port}" if url.port else host
+            safe_url = urlunsplit((url.scheme, netloc, url.path, "", ""))
+        else:
+            safe_url = self.image_base_url
+        values = self.model_dump(mode="json", exclude={"sources"})
+        values["image_base_url"] = safe_url
+        return {
+            name: {"value": value, "source": self.sources[name].value}
+            for name, value in values.items()
+        }

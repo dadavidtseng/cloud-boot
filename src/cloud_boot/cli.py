@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import json
 import os
 import signal
@@ -51,14 +52,14 @@ from typing import NoReturn, Protocol, TextIO
 
 from . import __version__
 from .artifacts import RetentionPolicy
+from .config import CliOverrides, ConfigError, apply_to_scenario, resolve_config
 from .coordinator import (
     RunCoordinator,
     RunResult,
-    default_artifact_dir,
-    default_cache_dir,
     production_dependencies,
 )
 from .errors import CloudBootError, ErrorPhase, ExitCode
+from .models import ResolvedConfig
 from .preflight import CheckResult, CheckStatus, check_host
 from .process import CancellationToken
 from .redact import SECRET_ENV_PREFIX, Redactor
@@ -98,11 +99,13 @@ class RunContext:
             sinks.
         retention: What happens to sensitive artifacts when the run ends.
         cancellation: Records termination signals; the runner passes it to every wait.
+        config: The resolved configuration; `None` uses the built-in defaults.
     """
 
     redactor: Redactor
     retention: RetentionPolicy = field(default_factory=RetentionPolicy)
     cancellation: CancellationToken = field(default_factory=CancellationToken)
+    config: ResolvedConfig | None = None
 
 
 # Builds the runner for one invocation from its progress callback, environment, and context.
@@ -351,6 +354,14 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
     )
     run.add_argument("scenario", help="path to the scenario YAML file")
     run.add_argument(
+        "--cache-dir", type=Path, help="image cache directory; overrides every configuration file"
+    )
+    run.add_argument(
+        "--artifact-dir",
+        type=Path,
+        help="where run directories are written; overrides every configuration file",
+    )
+    run.add_argument(
         "--skip-unavailable-host",
         action="store_true",
         help=(
@@ -387,22 +398,29 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
 
 # ----------------------------------------------------------------------------------------------------
 def _production_runner(progress: Progress, environ: Mapping[str, str], context: RunContext) -> Runner:
-    """Build the real coordinator, with directories taken from the XDG environment.
+    """Build the real coordinator from the run's resolved configuration.
 
     The context's redactor and cancellation token are the run's only ones: the coordinator
-    shares them with every process sink, artifact writer, and wait.
+    shares them with every process sink, artifact writer, and wait. Without a resolved
+    configuration, the built-in defaults apply.
     """
+    config = context.config or resolve_config(environ=environ, search_from=Path.cwd())
     dependencies = production_dependencies(
-        cache_dir=default_cache_dir(environ),
-        artifact_dir=default_artifact_dir(environ),
+        cache_dir=config.cache_dir,
+        artifact_dir=config.artifact_dir,
         redactor=context.redactor,
         cancellation=context.cancellation,
+        qemu_binary=config.qemu_binary,
+        image_base_url=config.image_base_url,
+        trusted_keyring=config.trusted_keyring,
     )
     return RunCoordinator(
         dependencies,
         progress=progress,
         retention=context.retention,
         cancellation=context.cancellation,
+        ssh_seconds=config.ssh_seconds,
+        configuration=config.report_values(),
     )
 
 
@@ -434,7 +452,11 @@ def main(
     except _ParserExit as e:
         return e.status
     if args.command == "doctor":
-        checks = (host_checks or _production_host_checks)(environment)
+        try:
+            checks = (host_checks or _production_host_checks)(environment)
+        except ConfigError as e:
+            _Console(err, redactor).failure(e)
+            return int(ExitCode.VALIDATION)
         return _doctor(args.format, out, checks)
 
     console = _Console(
@@ -477,6 +499,10 @@ def main(
     console.debug("cli", f"redacting secrets from: {', '.join(secret_names) or 'none'}")
     try:
         context = RunContext(redactor, retention)
+        overrides = CliOverrides(
+            cache_dir=args.cache_dir.absolute() if args.cache_dir else None,
+            artifact_dir=args.artifact_dir.absolute() if args.artifact_dir else None,
+        )
         return _run(
             args.scenario,
             out,
@@ -485,6 +511,7 @@ def main(
             context,
             runner_factory,
             skip_unavailable_host=args.skip_unavailable_host,
+            overrides=overrides,
         )
     except KeyboardInterrupt:
         # Interrupted outside a run, such as while loading the scenario or checking the host.
@@ -510,9 +537,12 @@ def _run(
     context: RunContext,
     runner_factory: RunnerFactory,
     skip_unavailable_host: bool = False,
+    overrides: CliOverrides | None = None,
 ) -> int:
     """Load and run one scenario, write its summary to stderr, and return its exit code.
 
+    The configuration is resolved right after the scenario loads, from the scenario's own
+    directory, so a bad configuration file stops the run before anything is created.
     Termination signals are recorded, not raised, from just before the runner is built until
     it returns, so the run always reaches its cleanup and final report.
     """
@@ -522,6 +552,20 @@ def _run(
         console.log("ERROR", ErrorPhase.VALIDATION, str(e))
         return int(ExitCode.VALIDATION)
     console.debug("scenario", f"loaded {loaded.source_path} (sha256 {loaded.source_sha256})")
+    try:
+        config = resolve_config(
+            environ=environ,
+            search_from=loaded.source_path.parent,
+            scenario=loaded.scenario,
+            cli=overrides,
+        )
+    except ConfigError as e:
+        console.failure(e)
+        return int(ExitCode.VALIDATION)
+    for name, entry in config.report_values().items():
+        console.debug("config", f"{name} = {entry['value']} ({entry['source']})")
+    loaded = apply_to_scenario(loaded, config)
+    context = dataclasses.replace(context, config=config)
 
     with _signals_recorded_in(context.cancellation):
         result = runner_factory(console.info, environ, context).run(loaded)
@@ -611,9 +655,19 @@ def _skipped(failure: CloudBootError, console: _Console, skip_unavailable_host: 
 
 # ----------------------------------------------------------------------------------------------------
 def _production_host_checks(environ: Mapping[str, str]) -> Sequence[CheckResult]:
-    """Check this host against the cache and artifact directories a run would use."""
+    """Check this host against the directories, QEMU, and keyring the configuration names.
+
+    There is no scenario, so the project file is searched for from the working directory.
+
+    Raises:
+        ConfigError: A configuration file is invalid.
+    """
+    config = resolve_config(environ=environ, search_from=Path.cwd())
     return check_host(
-        cache_dir=default_cache_dir(environ), artifact_dir=default_artifact_dir(environ)
+        cache_dir=config.cache_dir,
+        artifact_dir=config.artifact_dir,
+        trusted_keyring=config.trusted_keyring,
+        qemu_binary=config.qemu_binary,
     )
 
 

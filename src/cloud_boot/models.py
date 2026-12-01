@@ -34,6 +34,8 @@ from pydantic import (
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
+    "MAX_BOOTS",
+    "SHORTHAND_BOOT_NAME",
     "AssertionSpec",
     "BootPlan",
     "CloudInitStatusAssertion",
@@ -57,6 +59,11 @@ type Identifier = Annotated[
     StrictStr,
     Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9._-]*$"),
 ]
+
+# A scenario runs at most this many boots; each one is a full guest boot.
+MAX_BOOTS = 10
+# The name the single-boot shorthand gives its one boot.
+SHORTHAND_BOOT_NAME = "boot"
 
 # The whole run's time limit: 1 second to 1 hour. Assertions have their own, shorter limit.
 type PositiveTimeout = Annotated[StrictInt, Field(ge=1, le=3600)]
@@ -164,7 +171,14 @@ class PayloadSpec(StrictModel):
     bytes are passed through unchanged, so they reach cloud-init exactly as written. `file` is
     relative to the scenario file's directory and must stay inside it. Either way, a payload is
     limited to `cloud_boot.seed.MAX_PAYLOAD_BYTES` (16 MiB).
+
+    Only `inline` text may use `${secret:NAME}` references, which the loader expands; a file's
+    bytes are never changed, so a file that needs a secret must be made inline.
     """
+
+    model_config = ConfigDict(
+        json_schema_extra={"oneOf": [{"required": ["inline"]}, {"required": ["file"]}]}
+    )
 
     inline: StrictStr | None = None
     file: StrictStr | None = None
@@ -308,13 +322,15 @@ type AssertionSpec = Annotated[
 class BootPlan(StrictModel):
     """One boot of the guest, in the normalized form every downstream component consumes.
 
-    `ScenarioV1.to_boot_plan` builds it from the single-boot scenario. Scenarios with several
-    boots will produce one plan per boot, so components already handle plans rather than raw
-    scenarios. `name` names the boot's artifact directory, such as `boots/001-boot`.
+    A scenario lists its boots under `boots`, or uses the single-boot shorthand, which
+    `ScenarioV1.boot_plans` turns into one plan named `boot`. Each boot gets its own seed, exactly
+    as written: nothing carries over from the previous boot except the guest disk. `name`
+    names the boot's artifact directory, such as `boots/001-boot`, so names must be unique
+    within a scenario.
 
-    `wait_for_cloud_init` is reserved for multi-boot scenarios. Nothing reads it yet: the
-    runner always waits for cloud-init, and the cloud-init status assertion decides what
-    counts as success.
+    `wait_for_cloud_init` is reserved for multi-boot runs. Nothing reads it yet: the runner
+    always waits for cloud-init, and the cloud-init status assertion decides what counts as
+    success.
     """
 
     name: Identifier
@@ -322,10 +338,43 @@ class BootPlan(StrictModel):
     wait_for_cloud_init: StrictBool = True
     assertions: list[AssertionSpec] = Field(default_factory=list, max_length=100)
 
+    @field_validator("assertions")
+    @classmethod
+    def require_unique_assertion_ids(cls, value: list[AssertionSpec]) -> list[AssertionSpec]:
+        """Reject repeated assertion IDs; reports identify each result by its ID."""
+        return _require_unique_assertion_ids(value)
+
+
+# ----------------------------------------------------------------------------------------------------
+def _require_unique_assertion_ids(assertions: list[AssertionSpec]) -> list[AssertionSpec]:
+    """Return `assertions` unchanged, or raise ValueError naming each repeated ID."""
+    repeated = _repeated([assertion.id for assertion in assertions])
+    if repeated:
+        raise ValueError(f"assertion ids must be unique; repeated: {', '.join(repeated)}")
+    return assertions
+
+
+# ----------------------------------------------------------------------------------------------------
+def _repeated(names: list[str]) -> list[str]:
+    """Each name that appears more than once, in order of its first appearance."""
+    seen: set[str] = set()
+    repeated: dict[str, None] = {}
+    for name in names:
+        if name in seen:
+            repeated[name] = None
+        seen.add(name)
+    return list(repeated)
+
 
 # ----------------------------------------------------------------------------------------------------
 class ScenarioV1(StrictModel):
-    """A version 1 scenario file: one VM boot, its NoCloud seed, and the checks to run.
+    """A version 1 scenario file: the guest, its boots, and the checks to run after each boot.
+
+    A scenario takes one of two forms, never both. The shorthand sets `seed` and `assertions`
+    at the top level for the common single boot. The explicit form lists 1-10 named boots
+    under `boots`, for scenarios that need guest disk state to survive a reboot, such as a
+    changed instance ID. `boot_plans` turns either form into the same tuple of `BootPlan` objects,
+    and nothing downstream sees which form was written.
 
     Attributes:
         scenario_version: Schema version; must be 1.
@@ -335,10 +384,18 @@ class ScenarioV1(StrictModel):
         resources: Virtual CPU, memory, and disk for the guest.
         network_mode: Guest networking; only `nat` (QEMU user networking). It is not yet passed
             to the VM backend, which also defaults to `nat`.
-        timeout_seconds: Limit for the whole run: boot, waiting for cloud-init, and assertions.
-        seed: Contents of the NoCloud seed disk.
-        assertions: Checks run on the guest after cloud-init finishes. IDs must be unique.
+        timeout_seconds: Limit for the whole run: every boot, waiting for cloud-init, and
+            assertions.
+        seed: Shorthand form: contents of the NoCloud seed disk.
+        assertions: Shorthand form: checks run on the guest after cloud-init finishes. IDs must
+            be unique.
+        boots: Explicit form: the boots in order, with unique names.
     """
+
+    # The schema states the one-form rule too, so editors that read it can flag a mix.
+    model_config = ConfigDict(
+        json_schema_extra={"oneOf": [{"required": ["seed"]}, {"required": ["boots"]}]}
+    )
 
     scenario_version: Literal[1]
     name: Identifier
@@ -347,21 +404,57 @@ class ScenarioV1(StrictModel):
     resources: ResourceSpec = Field(default_factory=ResourceSpec)
     network_mode: NetworkMode = "nat"
     timeout_seconds: PositiveTimeout = 300
-    seed: SeedSpec
+    seed: SeedSpec | None = None
     assertions: list[AssertionSpec] = Field(default_factory=list, max_length=100)
+    boots: Annotated[list[BootPlan], Field(min_length=1, max_length=MAX_BOOTS)] | None = None
+
+    @field_validator("assertions")
+    @classmethod
+    def require_unique_assertion_ids(cls, value: list[AssertionSpec]) -> list[AssertionSpec]:
+        """Reject repeated assertion IDs; reports identify each result by its ID."""
+        return _require_unique_assertion_ids(value)
+
+    @field_validator("boots")
+    @classmethod
+    def require_unique_boot_names(cls, value: list[BootPlan] | None) -> list[BootPlan] | None:
+        """Reject repeated boot names; each one names an artifact directory."""
+        if value is not None:
+            repeated = _repeated([boot.name for boot in value])
+            if repeated:
+                raise ValueError(f"boot names must be unique; repeated: {', '.join(repeated)}")
+        return value
 
     @model_validator(mode="after")
-    def require_unique_assertion_ids(self) -> ScenarioV1:
-        """Reject repeated assertion IDs; reports identify each result by its ID."""
-        identifiers = [assertion.id for assertion in self.assertions]
+    def require_one_form(self) -> ScenarioV1:
+        """Require exactly one of the shorthand `seed` and the explicit `boots`.
 
-        if len(identifiers) != len(set(identifiers)):
-            raise ValueError("assertion ids must be unique")
+        Top-level `assertions` belong to the shorthand, so they cannot go with `boots` either,
+        even as an empty list: each boot lists its own.
+        """
+        if self.boots is None:
+            if self.seed is None:
+                raise ValueError("exactly one of 'seed' or 'boots' is required")
+            return self
+        mixed = [name for name in ("seed", "assertions") if name in self.model_fields_set]
+        if mixed:
+            raise ValueError(
+                f"{' and '.join(repr(name) for name in mixed)} cannot be used with 'boots'; "
+                "set them in each boot instead"
+            )
         return self
 
-    def to_boot_plan(self) -> BootPlan:
-        """Convert this single-boot scenario into its one `BootPlan`, named `boot`."""
-        return BootPlan(name="boot", seed=self.seed, assertions=self.assertions)
+    def boot_plans(self) -> tuple[BootPlan, ...]:
+        """Return the boots to run, in order; the shorthand becomes one boot named `boot`.
+
+        Raises:
+            ValueError: If neither form is set, which validation prevents unless the model was
+                built with `model_construct`.
+        """
+        if self.boots is not None:
+            return tuple(self.boots)
+        if self.seed is None:
+            raise ValueError("scenario has neither 'seed' nor 'boots'")
+        return (BootPlan(name=SHORTHAND_BOOT_NAME, seed=self.seed, assertions=self.assertions),)
 
 
 # ----------------------------------------------------------------------------------------------------

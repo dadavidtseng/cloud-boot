@@ -3,7 +3,9 @@
 # ----------------------------------------------------------------------------------------------------
 
 """
-Tests for strict Milestone 0 scenario loading.
+Tests for strict scenario loading of the single-boot shorthand.
+
+Multi-boot input, secret references, and schema export are covered in test_multiboot_schema.py.
 """
 
 # ----------------------------------------------------------------------------------------------------
@@ -99,7 +101,7 @@ seed:
 
     loaded = load_scenario(source)
 
-    assert loaded.scenario.seed.user_data.file == "payloads/user-data.yaml"
+    assert loaded.boots[0].seed.user_data.file == "payloads/user-data.yaml"
 
 
 @pytest.mark.parametrize("assertions", ["", "assertions: []\n"])
@@ -236,19 +238,6 @@ def test_rejects_excessive_yaml_nesting(tmp_path: Path) -> None:
         load_scenario(source)
 
 
-def test_rejects_secret_reference_without_reading_environment(tmp_path: Path) -> None:
-    source = write_scenario(
-        tmp_path,
-        VALID_SCENARIO.replace("boot-ok", "${secret:BOOT_TOKEN}"),
-    )
-
-    with pytest.raises(ScenarioValidationError) as raised:
-        load_scenario(source, {"CLOUD_BOOT_SECRET_BOOT_TOKEN": "not-read"})
-
-    assert "$.seed.user_data.inline" in str(raised.value)
-    assert "not supported in Milestone 0" in str(raised.value)
-
-
 @pytest.mark.parametrize("file_path", ["../user-data", "/tmp/user-data", "C:\\user-data"])
 def test_rejects_payload_path_traversal(tmp_path: Path, file_path: str) -> None:
     source = write_scenario(
@@ -317,20 +306,15 @@ seed:
     assert "$.seed.user_data.file: file does not exist or is not a regular file" in str(raised.value)
 
 
-@pytest.mark.parametrize(
-    ("field", "message"),
-    [
-        ("boots: []", "multi-boot input is not supported"),
-        ("fault: {type: missing-meta-data}", "fault input is not supported"),
-    ],
-)
-def test_rejects_features_deferred_beyond_milestone_zero(
-    tmp_path: Path, field: str, message: str
-) -> None:
-    source = write_scenario(tmp_path, VALID_SCENARIO + field + "\n")
+def test_rejects_fault_input_until_typed_faults_exist(tmp_path: Path) -> None:
+    source = write_scenario(tmp_path, VALID_SCENARIO + "fault: {type: missing-meta-data}\n")
 
-    with pytest.raises(ScenarioValidationError, match=message):
+    with pytest.raises(ScenarioValidationError) as raised:
         load_scenario(source)
+
+    assert str(raised.value) == (
+        "invalid scenario: $.fault: NoCloud fault input is not supported yet"
+    )
 
 
 def test_rejects_unsupported_assertion_with_precise_location(tmp_path: Path) -> None:
@@ -415,7 +399,7 @@ def with_hostname(tmp_path: Path, hostname: str) -> Path:
 def test_accepts_dns_host_names(tmp_path: Path, hostname: str) -> None:
     loaded = load_scenario(with_hostname(tmp_path, hostname))
 
-    assert loaded.scenario.seed.local_hostname == hostname
+    assert loaded.boots[0].seed.local_hostname == hostname
 
 
 @pytest.mark.parametrize(

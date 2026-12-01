@@ -547,9 +547,18 @@ def _run(
     it returns, so the run always reaches its cleanup and final report.
     """
     try:
-        loaded = load_scenario(scenario, environ)
+        loaded = load_scenario(scenario, environ, redactor=context.redactor)
     except ScenarioValidationError as e:
         console.log("ERROR", ErrorPhase.VALIDATION, str(e))
+        return int(ExitCode.VALIDATION)
+    if len(loaded.boots) > 1:
+        # The runner executes one boot; running only the first would look like a full pass.
+        console.log(
+            "ERROR",
+            ErrorPhase.VALIDATION,
+            f"{loaded.source_path} lists {len(loaded.boots)} boots; "
+            "running more than one boot is not supported yet",
+        )
         return int(ExitCode.VALIDATION)
     console.debug("scenario", f"loaded {loaded.source_path} (sha256 {loaded.source_sha256})")
     try:

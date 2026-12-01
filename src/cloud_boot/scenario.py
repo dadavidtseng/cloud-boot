@@ -5,9 +5,11 @@
 """Load a scenario file safely and turn it into validated models.
 
 `load_scenario` reads at most `MAX_SCENARIO_BYTES` of UTF-8, parses it with a strict YAML loader
-(no duplicate keys, bounded aliases and nesting), rejects input that Milestone 0 does not support,
-validates it against `ScenarioV1`, and checks that payload files stay inside the scenario's
-directory. Every problem is reported as a `ScenarioValidationError` carrying the field locations.
+(no duplicate keys, bounded aliases and nesting), expands `${secret:NAME}` references in inline
+payload text, validates it against `ScenarioV1`, and checks that every boot's payload files stay
+inside the scenario's directory. Either scenario form, one shorthand boot or a `boots` list,
+becomes the same tuple of `BootPlan` objects. Every problem is reported as a `ScenarioValidationError`
+carrying the field locations. `export_schema` returns the JSON Schema of the scenario format.
 
 `ScenarioValidationError` is deliberately not a `CloudBootError`: validation fails before any run
 exists, so there is no report to write, and the CLI prints it and exits with
@@ -18,6 +20,8 @@ exists, so there is no report to write, and the CLI prints it and exits with
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,15 +36,18 @@ from yaml.nodes import MappingNode, Node
 from yaml.resolver import BaseResolver
 
 from cloud_boot.models import BootPlan, PayloadSpec, ScenarioV1, SeedSpec
+from cloud_boot.redact import SECRET_ENV_PREFIX, Redactor, SecretRejectedError
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
+    "JSON_SCHEMA_DIALECT",
     "MAX_SCENARIO_BYTES",
     "MAX_YAML_ALIASES",
     "MAX_YAML_DEPTH",
     "LoadedScenario",
     "ScenarioIssue",
     "ScenarioValidationError",
+    "export_schema",
     "load_scenario",
 ]
 
@@ -56,9 +63,20 @@ MAX_YAML_ALIASES = 50
 # would surface as an internal error instead of a validation error.
 MAX_YAML_DEPTH = 64
 
-# Prefix of the `${secret:NAME}` syntax reserved by the design; Milestone 0 rejects it.
-_SECRET_REFERENCE = "${secret:"
-_SECRET_UNSUPPORTED = "secret references are not supported in Milestone 0"
+# A secret reference, `${secret:NAME}`, expands to the `CLOUD_BOOT_SECRET_NAME` variable.
+_SECRET_PREFIX = "${secret:"
+_SECRET_REFERENCE = re.compile(r"\$\{secret:([A-Za-z0-9_]+)\}")
+_SECRET_MALFORMED = "secret reference must look like ${secret:NAME}, NAME being letters, digits, or _"
+_SECRET_ONLY_INLINE = "secret references are allowed only in inline payload text"
+_SECRET_IN_KEY = "secret references are not allowed in field names"
+
+_FAULT_UNSUPPORTED = "NoCloud fault input is not supported yet"
+
+# The JSON Schema dialect Pydantic generates.
+JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+# The seed fields that hold a payload, in seed order.
+_PAYLOAD_FIELDS = ("user_data", "vendor_data", "network_config")
 
 # One step of a field location: a mapping key or a list index.
 type LocationPart = str | int
@@ -112,8 +130,11 @@ class LoadedScenario:
 
     `source_path` is absolute, and payload files are resolved relative to its directory.
     `source_sha256` is the digest of the bytes that were validated, so the report names what ran
-    even if the file changes later. `boots` holds one plan per boot, in order, and always exactly
-    one in Milestone 0.
+    even if the file changes later. `boots` holds one plan per boot, in order, whichever form the
+    scenario used.
+
+    `scenario` and `boots` hold expanded secrets, which the redactor passed to `load_scenario`
+    already knows; never persist them without redacting.
     """
 
     source_path: Path
@@ -237,28 +258,62 @@ def _yaml_issue(error: yaml.YAMLError) -> ScenarioIssue:
 
 
 # ----------------------------------------------------------------------------------------------------
-def _find_secret_references(document: object) -> list[ScenarioIssue]:
-    """Report every `${secret:...}` in the document's keys or values; Milestone 0 has none.
+def _expand_secret_references(
+    document: object, environ: Mapping[str, str], redactor: Redactor
+) -> list[ScenarioIssue]:
+    """Expand each `${secret:NAME}` in inline payload text in place; report every other use.
 
-    This runs before schema validation because a secret in a free-text field such as
-    `user_data.inline` would otherwise pass validation and reach the guest unexpanded. It also
-    reports lists that contain themselves through an alias.
+    This runs before schema validation, so the models only ever see expanded text. A reference
+    may appear only in a payload's `inline` text (`seed.<payload>.inline`, at the top level or
+    in a boot), where it is replaced with `CLOUD_BOOT_SECRET_<NAME>` from `environ`. Each value
+    is registered with `redactor` before it replaces the reference, so the expanded text is
+    redacted wherever it is written later. Anywhere else, including field names, a reference is
+    an error: names, paths, and IDs end up in directory names and reports, where redaction
+    would garble them. A reference to an unset or empty variable, or to a value the redactor
+    rejects, is an error too. There is no escape for a literal `${secret:`.
 
-    Each container is checked once, even when aliases share it, so the work grows with the
-    document rather than with its expanded tree, and a secret in a shared container is
-    reported at its first location only. Only the dicts and lists that plain YAML produces are
-    walked; tagged collections such as `!!set` are skipped, and no schema field accepts them.
+    This walk also reports lists that contain themselves through an alias. Each container is
+    checked once, even when aliases share it, so the work grows with the document rather than
+    with its expanded tree, and a reference in a shared container is reported at its first
+    location only. Only the dicts and lists that plain YAML produces are walked; tagged
+    collections such as `!!set` are skipped, and no schema field accepts them.
     """
     issues: list[ScenarioIssue] = []
     active: set[int] = set()  # containers on the current path, to detect recursion
     seen: set[int] = set()  # containers already checked, to skip shared aliases
 
+    def expand(text: str, location: tuple[LocationPart, ...]) -> str:
+        if _SECRET_PREFIX not in text:
+            return text
+        if not _is_inline_payload(location):
+            issues.append(ScenarioIssue(location, _SECRET_ONLY_INLINE))
+            return text
+        parts: list[str] = []
+        position = 0
+        while (start := text.find(_SECRET_PREFIX, position)) != -1:
+            match = _SECRET_REFERENCE.match(text, start)
+            if match is None:
+                issues.append(ScenarioIssue(location, _SECRET_MALFORMED))
+                return text
+            parts += [text[position:start], resolve(match.group(1), location)]
+            position = match.end()
+        return "".join(parts) + text[position:]
+
+    def resolve(name: str, location: tuple[LocationPart, ...]) -> str:
+        variable = f"{SECRET_ENV_PREFIX}{name}"
+        value = environ.get(variable, "")
+        if not value:
+            issues.append(ScenarioIssue(location, f"secret {name} needs {variable} to be set"))
+            return ""
+        try:
+            redactor.register(value, source=variable)
+        except SecretRejectedError as e:
+            issues.append(ScenarioIssue(location, str(e)))
+            return ""
+        return value
+
     def walk(value: object, location: tuple[LocationPart, ...]) -> None:
-        if isinstance(value, str):
-            if _SECRET_REFERENCE in value:
-                issues.append(ScenarioIssue(location, _SECRET_UNSUPPORTED))
-            return
-        if not isinstance(value, (Mapping, list)):
+        if not isinstance(value, (dict, list)):
             return
         identity = id(value)
         if identity in active:
@@ -269,20 +324,41 @@ def _find_secret_references(document: object) -> list[ScenarioIssue]:
         seen.add(identity)
         active.add(identity)
         try:
-            if isinstance(value, Mapping):
-                for key, item in value.items():
+            if isinstance(value, dict):
+                for key, item in list(value.items()):
                     key_location = (*location, str(key))
-                    if isinstance(key, str) and _SECRET_REFERENCE in key:
-                        issues.append(ScenarioIssue(key_location, _SECRET_UNSUPPORTED))
-                    walk(item, key_location)
+                    if isinstance(key, str) and _SECRET_PREFIX in key:
+                        issues.append(ScenarioIssue(key_location, _SECRET_IN_KEY))
+                    if isinstance(item, str):
+                        value[key] = expand(item, key_location)
+                    else:
+                        walk(item, key_location)
             else:
                 for index, item in enumerate(value):
-                    walk(item, (*location, index))
+                    if isinstance(item, str):
+                        value[index] = expand(item, (*location, index))
+                    else:
+                        walk(item, (*location, index))
         finally:
             active.remove(identity)
 
     walk(document, ())
     return issues
+
+
+# ----------------------------------------------------------------------------------------------------
+def _is_inline_payload(location: tuple[LocationPart, ...]) -> bool:
+    """Whether `location` is `seed.<payload>.inline`, at the top level or in `boots[N]`."""
+    if len(location) < 3:
+        return False
+    *parent, seed, payload, inline = location
+    in_boot = len(parent) == 2 and parent[0] == "boots" and isinstance(parent[1], int)
+    return (
+        (not parent or in_boot)
+        and seed == "seed"
+        and payload in _PAYLOAD_FIELDS
+        and inline == "inline"
+    )
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -313,28 +389,34 @@ def _payloads(seed: SeedSpec) -> tuple[tuple[str, PayloadSpec], ...]:
 
 
 # ----------------------------------------------------------------------------------------------------
-def _validate_payload_containment(scenario: ScenarioV1, scenario_dir: Path) -> list[ScenarioIssue]:
+def _validate_payload_containment(
+    scenario: ScenarioV1, boots: tuple[BootPlan, ...], scenario_dir: Path
+) -> list[ScenarioIssue]:
     """Check that each payload file, after resolving symlinks, is a regular file in the directory.
 
     This is the second of the three containment checks described in
     `cloud_boot.models._validate_relative_file`. It runs at load time so that a missing or
-    misplaced file fails validation before any image is downloaded. `cloud_boot.seed` checks
-    again when it reads the file, since the file can change in between.
+    misplaced file in any boot fails validation before any image is downloaded.
+    `cloud_boot.seed` checks again when it reads the file, since the file can change in between.
+    Issues are located where the scenario wrote the file: `seed...` for the shorthand, and
+    `boots[N].seed...` for a listed boot.
     """
     root = scenario_dir.resolve()
     issues: list[ScenarioIssue] = []
 
-    for field_name, payload in _payloads(scenario.seed):
-        if payload.file is None:
-            continue
-        candidate = (root / payload.file).resolve()
-        location = ("seed", field_name, "file")
-        if not candidate.is_relative_to(root):
-            issues.append(
-                ScenarioIssue(location, "file path resolves outside the scenario directory")
-            )
-        elif not candidate.is_file():
-            issues.append(ScenarioIssue(location, "file does not exist or is not a regular file"))
+    for index, boot in enumerate(boots):
+        prefix: tuple[LocationPart, ...] = () if scenario.boots is None else ("boots", index)
+        for field_name, payload in _payloads(boot.seed):
+            if payload.file is None:
+                continue
+            candidate = (root / payload.file).resolve()
+            location = (*prefix, "seed", field_name, "file")
+            if not candidate.is_relative_to(root):
+                issues.append(
+                    ScenarioIssue(location, "file path resolves outside the scenario directory")
+                )
+            elif not candidate.is_file():
+                issues.append(ScenarioIssue(location, "file does not exist or is not a regular file"))
     return issues
 
 
@@ -383,25 +465,35 @@ def _read_scenario(path: Path) -> tuple[str, str]:
 
 
 # ----------------------------------------------------------------------------------------------------
-def load_scenario(path: str | Path, environ: Mapping[str, str] | None = None) -> LoadedScenario:
-    """Load, validate, and normalize one Milestone 0 scenario file.
+def load_scenario(
+    path: str | Path,
+    environ: Mapping[str, str] | None = None,
+    *,
+    redactor: Redactor | None = None,
+) -> LoadedScenario:
+    """Load, validate, and normalize one scenario file.
 
     The checks run in order, and the first stage that finds problems raises with all of that
-    stage's issues: reading the file, parsing YAML, rejecting input Milestone 0 does not support
-    (`boots`, `fault`, and `${secret:...}` references), schema validation, and payload file
-    checks.
+    stage's issues: reading the file, parsing YAML, rejecting `fault` input (not supported
+    yet) and expanding `${secret:NAME}` references, schema validation, and payload file
+    checks. Either scenario form, the single-boot shorthand or the explicit `boots` list,
+    loads to the same `LoadedScenario.boots`.
+
+    The expanded scenario exists only in memory; nothing here writes it, and no issue message
+    quotes a scenario value.
 
     Args:
         path: The scenario file. It is resolved, following symlinks, so payload files are
             relative to the directory of the real scenario file.
-        environ: Reserved for expanding `${secret:NAME}` from `CLOUD_BOOT_SECRET_NAME`
-            variables in a later milestone. It is not read now: every secret reference is
-            rejected.
+        environ: Where `${secret:NAME}` finds `CLOUD_BOOT_SECRET_NAME`; `os.environ` if not
+            given.
+        redactor: The run's redactor. Each expanded secret is registered with it before the
+            expanded text exists, so the caller's logs and artifacts redact it. Without one,
+            secrets are still checked against the redactor's rules.
 
     Raises:
         ScenarioValidationError: If any check fails.
     """
-    del environ  # Reserved; see the docstring.
     source_path = Path(path).expanduser().resolve()
     document, source_sha256 = _read_scenario(source_path)
     try:
@@ -418,14 +510,9 @@ def load_scenario(path: str | Path, environ: Mapping[str, str] | None = None) ->
             [ScenarioIssue((), "all top-level field names must be strings")]
         )
 
-    unsupported: list[ScenarioIssue] = []
-    if "boots" in raw:
-        unsupported.append(
-            ScenarioIssue(("boots",), "multi-boot input is not supported in Milestone 0")
-        )
-    if "fault" in raw:
-        unsupported.append(ScenarioIssue(("fault",), "fault input is not supported in Milestone 0"))
-    issues = unsupported + _find_secret_references(raw)
+    issues = _find_faults(raw) + _expand_secret_references(
+        raw, os.environ if environ is None else environ, redactor or Redactor()
+    )
     if issues:
         raise ScenarioValidationError(issues)
 
@@ -434,7 +521,8 @@ def load_scenario(path: str | Path, environ: Mapping[str, str] | None = None) ->
     except ValidationError as e:
         raise ScenarioValidationError(_pydantic_issues(e)) from e
 
-    containment_issues = _validate_payload_containment(scenario, source_path.parent)
+    boots = scenario.boot_plans()
+    containment_issues = _validate_payload_containment(scenario, boots, source_path.parent)
     if containment_issues:
         raise ScenarioValidationError(containment_issues)
 
@@ -442,5 +530,35 @@ def load_scenario(path: str | Path, environ: Mapping[str, str] | None = None) ->
         source_path=source_path,
         source_sha256=source_sha256,
         scenario=scenario,
-        boots=(scenario.to_boot_plan(),),
+        boots=boots,
     )
+
+
+# ----------------------------------------------------------------------------------------------------
+def _find_faults(raw: dict[str, object]) -> list[ScenarioIssue]:
+    """Report each `fault`, at the top level or in a boot; typed NoCloud faults come later.
+
+    Without this, a boot's `fault` would fail as an unknown field, which reads as a typo
+    rather than as a feature that does not exist yet.
+    """
+    issues: list[ScenarioIssue] = []
+    if "fault" in raw:
+        issues.append(ScenarioIssue(("fault",), _FAULT_UNSUPPORTED))
+    boots = raw.get("boots")
+    if isinstance(boots, list):
+        for index, boot in enumerate(boots):
+            if isinstance(boot, dict) and "fault" in boot:
+                issues.append(ScenarioIssue(("boots", index, "fault"), _FAULT_UNSUPPORTED))
+    return issues
+
+
+# ----------------------------------------------------------------------------------------------------
+def export_schema() -> dict[str, object]:
+    """Return the JSON Schema of a version 1 scenario file, the same on every call.
+
+    It is generated from `ScenarioV1`, so it always matches what `load_scenario` validates,
+    except for checks no schema can express: payload files must exist inside the scenario
+    directory, and secret references are allowed only in inline payload text. Serialize it with
+    sorted keys to get a stable snapshot.
+    """
+    return {"$schema": JSON_SCHEMA_DIALECT, **ScenarioV1.model_json_schema(mode="validation")}

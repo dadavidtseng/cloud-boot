@@ -35,15 +35,22 @@ from pydantic import (
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
     "MAX_BOOTS",
+    "MAX_PAYLOAD_BYTES",
     "SHORTHAND_BOOT_NAME",
     "AssertionSpec",
     "BootPlan",
     "CloudInitStatusAssertion",
     "ConfigFileV1",
     "ConfigSource",
+    "EmptyInstanceId",
     "FileAssertion",
     "ImageSpec",
+    "InvalidSeedContent",
+    "MalformedCloudConfig",
+    "MissingMetaData",
     "NetworkMode",
+    "NoCloudFault",
+    "OversizedInput",
     "PackageInstalledAssertion",
     "PayloadSpec",
     "ResolvedConfig",
@@ -62,6 +69,8 @@ type Identifier = Annotated[
 
 # A scenario runs at most this many boots; each one is a full guest boot.
 MAX_BOOTS = 10
+# The largest payload a seed may carry, and the cap on `oversized-input`.
+MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 # The name the single-boot shorthand gives its one boot.
 SHORTHAND_BOOT_NAME = "boot"
 
@@ -170,7 +179,7 @@ class PayloadSpec(StrictModel):
     Exactly one of `inline` and `file` must be set. Inline text is encoded as UTF-8; a file's
     bytes are passed through unchanged, so they reach cloud-init exactly as written. `file` is
     relative to the scenario file's directory and must stay inside it. Either way, a payload is
-    limited to `cloud_boot.seed.MAX_PAYLOAD_BYTES` (16 MiB).
+    limited to `MAX_PAYLOAD_BYTES` (16 MiB).
 
     Only `inline` text may use `${secret:NAME}` references, which the loader expands; a file's
     bytes are never changed, so a file that needs a secret must be made inline.
@@ -319,6 +328,92 @@ type AssertionSpec = Annotated[
 
 
 # ----------------------------------------------------------------------------------------------------
+class MalformedCloudConfig(StrictModel):
+    """Make a `#cloud-config` payload fail to parse as YAML.
+
+    The seed builder keeps the payload and appends a line with an unclosed flow sequence, so
+    cloud-init sees its `#cloud-config` header but cannot parse the document. The target must
+    start with `#cloud-config`; the builder checks, since a payload file is read only then.
+    """
+
+    type: Literal["malformed-cloud-config"]
+    target: Literal["user-data", "vendor-data"]
+
+
+# ----------------------------------------------------------------------------------------------------
+class MissingMetaData(StrictModel):
+    """Leave `meta-data` off the seed media.
+
+    NoCloud needs `meta-data`, so cloud-init should not use the seed at all. The file also
+    carries the run's SSH key, so the guest is not reachable over SSH in this boot.
+    """
+
+    type: Literal["missing-meta-data"]
+
+
+# ----------------------------------------------------------------------------------------------------
+class EmptyInstanceId(StrictModel):
+    """Write `meta-data` with an empty `instance-id` instead of the seed's own.
+
+    The rest of `meta-data`, including the run's SSH key, is unchanged.
+    """
+
+    type: Literal["empty-instance-id"]
+
+
+# ----------------------------------------------------------------------------------------------------
+class InvalidSeedContent(StrictModel):
+    """Replace one seed file with bytes that are not UTF-8, so no YAML parser accepts them.
+
+    The replacement is the fixed `cloud_boot.seed.INVALID_SEED_CONTENT`. Targeting `meta-data`
+    also drops the run's SSH key.
+    """
+
+    type: Literal["invalid-seed-content"]
+    target: Literal["meta-data", "user-data", "vendor-data", "network-config"]
+
+
+# ----------------------------------------------------------------------------------------------------
+class OversizedInput(StrictModel):
+    """Pad a payload with YAML comment lines until it is exactly `size_bytes` long.
+
+    Comments keep a valid document valid, so only its size changes. `size_bytes` is capped at
+    `MAX_PAYLOAD_BYTES` (16 MiB) and must exceed the payload's own size, which the seed builder
+    checks.
+    """
+
+    type: Literal["oversized-input"]
+    target: Literal["user-data", "vendor-data", "network-config"]
+    size_bytes: Annotated[StrictInt, Field(ge=1, le=MAX_PAYLOAD_BYTES)]
+
+
+# ----------------------------------------------------------------------------------------------------
+# One deliberate NoCloud fault for a boot. Faults are typed so that a malformed payload is the
+# scenario's stated intent, not a mistake: the scenario itself stays valid, and the report says
+# what was changed.
+type NoCloudFault = Annotated[
+    MalformedCloudConfig | MissingMetaData | EmptyInstanceId | InvalidSeedContent | OversizedInput,
+    Field(discriminator="type"),
+]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _require_fault_target(seed: SeedSpec, fault: NoCloudFault | None) -> None:
+    """Raise ValueError if `fault` targets a payload the seed does not set.
+
+    `user-data` and `meta-data` always exist. `vendor-data` is written empty when not set, but
+    a fault must name a payload the scenario wrote, so it must be set too.
+    """
+    target = getattr(fault, "target", None)
+    if target in ("vendor-data", "network-config") and (
+        getattr(seed, target.replace("-", "_")) is None
+    ):
+        raise ValueError(f"fault targets {target}, which the seed does not set")
+
+
+# ----------------------------------------------------------------------------------------------------
+
+
 class BootPlan(StrictModel):
     """One boot of the guest, in the normalized form every downstream component consumes.
 
@@ -328,6 +423,9 @@ class BootPlan(StrictModel):
     names the boot's artifact directory, such as `boots/001-boot`, so names must be unique
     within a scenario.
 
+    `fault` deliberately breaks this boot's seed media, and only this boot's; a fault that
+    targets a payload must name one the seed sets.
+
     `wait_for_cloud_init` is reserved for multi-boot runs. Nothing reads it yet: the runner
     always waits for cloud-init, and the cloud-init status assertion decides what counts as
     success.
@@ -335,6 +433,7 @@ class BootPlan(StrictModel):
 
     name: Identifier
     seed: SeedSpec
+    fault: NoCloudFault | None = None
     wait_for_cloud_init: StrictBool = True
     assertions: list[AssertionSpec] = Field(default_factory=list, max_length=100)
 
@@ -343,6 +442,12 @@ class BootPlan(StrictModel):
     def require_unique_assertion_ids(cls, value: list[AssertionSpec]) -> list[AssertionSpec]:
         """Reject repeated assertion IDs; reports identify each result by its ID."""
         return _require_unique_assertion_ids(value)
+
+    @model_validator(mode="after")
+    def require_fault_target(self) -> BootPlan:
+        """Reject a fault aimed at a payload this boot's seed does not set."""
+        _require_fault_target(self.seed, self.fault)
+        return self
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -387,6 +492,7 @@ class ScenarioV1(StrictModel):
         timeout_seconds: Limit for the whole run: every boot, waiting for cloud-init, and
             assertions.
         seed: Shorthand form: contents of the NoCloud seed disk.
+        fault: Shorthand form: a deliberate NoCloud fault applied to the seed disk.
         assertions: Shorthand form: checks run on the guest after cloud-init finishes. IDs must
             be unique.
         boots: Explicit form: the boots in order, with unique names.
@@ -405,6 +511,7 @@ class ScenarioV1(StrictModel):
     network_mode: NetworkMode = "nat"
     timeout_seconds: PositiveTimeout = 300
     seed: SeedSpec | None = None
+    fault: NoCloudFault | None = None
     assertions: list[AssertionSpec] = Field(default_factory=list, max_length=100)
     boots: Annotated[list[BootPlan], Field(min_length=1, max_length=MAX_BOOTS)] | None = None
 
@@ -428,19 +535,21 @@ class ScenarioV1(StrictModel):
     def require_one_form(self) -> ScenarioV1:
         """Require exactly one of the shorthand `seed` and the explicit `boots`.
 
-        Top-level `assertions` belong to the shorthand, so they cannot go with `boots` either,
-        even as an empty list: each boot lists its own.
+        Top-level `fault` and `assertions` belong to the shorthand, so they cannot go with
+        `boots` either, even as an empty list: each boot sets its own. A shorthand fault must
+        target a payload the seed sets.
         """
         if self.boots is None:
             if self.seed is None:
                 raise ValueError("exactly one of 'seed' or 'boots' is required")
+            _require_fault_target(self.seed, self.fault)
             return self
-        mixed = [name for name in ("seed", "assertions") if name in self.model_fields_set]
+        mixed = [
+            repr(name) for name in ("seed", "fault", "assertions") if name in self.model_fields_set
+        ]
         if mixed:
-            raise ValueError(
-                f"{' and '.join(repr(name) for name in mixed)} cannot be used with 'boots'; "
-                "set them in each boot instead"
-            )
+            names = mixed[0] if len(mixed) == 1 else f"{', '.join(mixed[:-1])} and {mixed[-1]}"
+            raise ValueError(f"{names} cannot be used with 'boots'; set them in each boot instead")
         return self
 
     def boot_plans(self) -> tuple[BootPlan, ...]:
@@ -454,7 +563,14 @@ class ScenarioV1(StrictModel):
             return tuple(self.boots)
         if self.seed is None:
             raise ValueError("scenario has neither 'seed' nor 'boots'")
-        return (BootPlan(name=SHORTHAND_BOOT_NAME, seed=self.seed, assertions=self.assertions),)
+        return (
+            BootPlan(
+                name=SHORTHAND_BOOT_NAME,
+                seed=self.seed,
+                fault=self.fault,
+                assertions=self.assertions,
+            ),
+        )
 
 
 # ----------------------------------------------------------------------------------------------------

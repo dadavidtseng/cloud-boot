@@ -13,6 +13,10 @@ VM attaches as a read-only disk:
 - `vendor-data`: the scenario's payload, or empty.
 - `network-config`: the scenario's payload, only when given.
 
+A boot plan may also carry a deliberate NoCloud fault, which changes one of these files after
+they are assembled: see `AppliedFault`. The result is checked to really have the fault, and the
+ISO is verified against the faulted files, so expected malformed content is never rejected.
+
 Every file is read back from the finished ISO and compared byte for byte before the seed is
 published as `seed.iso`.
 """
@@ -36,13 +40,16 @@ import yaml
 from pycdlib.pycdlibexception import PyCdlibException
 
 from .errors import CloudBootError, ErrorPhase, ExitCode
-from .models import BootPlan, PayloadSpec, SeedSpec
+from .models import MAX_PAYLOAD_BYTES, BootPlan, NoCloudFault, PayloadSpec, SeedSpec
 
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
+    "INVALID_SEED_CONTENT",
+    "MALFORMED_CLOUD_CONFIG_LINE",
     "MAX_PAYLOAD_BYTES",
     "SEED_FILENAME",
     "SEED_LABEL",
+    "AppliedFault",
     "SeedArtifact",
     "SeedBuildError",
     "SeedFile",
@@ -53,7 +60,14 @@ __all__ = [
 # ----------------------------------------------------------------------------------------------------
 SEED_LABEL = "CIDATA"  # The volume label NoCloud searches for.
 SEED_FILENAME = "seed.iso"
-MAX_PAYLOAD_BYTES = 16 * 1024 * 1024  # Per payload; `PayloadSpec` documents this same limit.
+
+# `malformed-cloud-config` appends this line. An unclosed flow sequence at column 0 ends any block
+# scalar above it, so no YAML parser accepts the result.
+MALFORMED_CLOUD_CONFIG_LINE = b"cloud-boot-malformed: [unclosed\n"
+# `invalid-seed-content` replaces its target with these bytes, which are not UTF-8.
+INVALID_SEED_CONTENT = b"\xff\xfecloud-boot invalid seed content\xc0\x80\n"
+# `oversized-input` pads with comment lines of this many bytes, newline included.
+_PADDING_LINE_BYTES = 64
 
 # NoCloud reads these Rock Ridge/Joliet names; each needs an ISO-9660 level-1 (8.3) alias.
 _LEVEL1_PATHS: Mapping[str, str] = {
@@ -102,11 +116,33 @@ class SeedArtifact:
 
     Attributes:
         path: The published `seed.iso`.
-        files: One entry per file on the media, in the order written.
+        files: One entry per file on the media, in the order written; after any fault.
+        fault: The fault applied to this seed, or `None`.
     """
 
     path: Path
     files: tuple[SeedFile, ...]
+    fault: AppliedFault | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class AppliedFault:
+    """A NoCloud fault as applied to one seed: what it changed, and the file before and after.
+
+    Attributes:
+        type: The fault's `type`, such as `oversized-input`.
+        target: The NoCloud file it changed, such as `user-data`.
+        parameters: The fault's other settings, such as `size_bytes`; empty if it has none.
+        before_sha256: SHA-256 of the target as cloud-boot would have written it.
+        after_sha256: SHA-256 of the target on the media, or `None` if the fault removed it.
+    """
+
+    type: str
+    target: str
+    parameters: Mapping[str, int]
+    before_sha256: str
+    after_sha256: str | None
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -134,9 +170,11 @@ def build_seed(
 
     Raises:
         SeedBuildError: If a payload cannot be read, exceeds the size limit, or the ISO cannot
-            be written or fails verification.
+            be written or fails verification; or if the plan's fault cannot apply to its seed,
+            such as `oversized-input` smaller than the payload.
     """
     contents = _collect_seed_contents(plan.seed, ssh_public_key, Path(scenario_dir))
+    fault = None if plan.fault is None else _apply_fault(plan.fault, contents)
     destination = Path(output_dir)
     try:
         destination.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -169,7 +207,128 @@ def build_seed(
             SeedFile(name=name, sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
             for name, data in contents.items()
         ),
+        fault=fault,
     )
+
+
+# ----------------------------------------------------------------------------------------------------
+def _apply_fault(fault: NoCloudFault, contents: dict[str, bytes]) -> AppliedFault:
+    """Change `contents` in place as `fault` says, check the fault took, and describe it.
+
+    Raises:
+        SeedBuildError: If the fault cannot apply to these files: `malformed-cloud-config` on a
+            payload without a `#cloud-config` header, or `oversized-input` no larger than its
+            payload. A payload file is read only now, so these cannot be validation errors.
+    """
+    target = getattr(fault, "target", "meta-data")
+    before = contents[target]
+    parameters: dict[str, int] = {}
+    context = {"fault": fault.type, "target": target}
+    match fault.type:
+        case "malformed-cloud-config":
+            if not before.startswith(b"#cloud-config"):
+                raise SeedBuildError(
+                    f"malformed-cloud-config needs {target} to start with #cloud-config",
+                    context=context,
+                )
+            contents[target] = _end_line(before) + MALFORMED_CLOUD_CONFIG_LINE
+        case "missing-meta-data":
+            del contents[target]
+        case "empty-instance-id":
+            document = yaml.safe_load(before)
+            document["instance-id"] = ""
+            contents[target] = _dump_meta_data(document)
+        case "invalid-seed-content":
+            contents[target] = INVALID_SEED_CONTENT
+        case "oversized-input":
+            parameters["size_bytes"] = fault.size_bytes
+            if fault.size_bytes <= len(before):
+                raise SeedBuildError(
+                    f"oversized-input size_bytes must exceed the {len(before)}-byte {target}",
+                    context={**context, "size_bytes": fault.size_bytes},
+                )
+            contents[target] = _pad(before, fault.size_bytes)
+    _check_fault(fault, target, contents)
+    after = contents.get(target)
+    return AppliedFault(
+        type=fault.type,
+        target=target,
+        parameters=parameters,
+        before_sha256=hashlib.sha256(before).hexdigest(),
+        after_sha256=None if after is None else hashlib.sha256(after).hexdigest(),
+    )
+
+
+# ----------------------------------------------------------------------------------------------------
+def _end_line(data: bytes) -> bytes:
+    """Return `data` ending with a newline, unless it is empty."""
+    return data if not data or data.endswith(b"\n") else data + b"\n"
+
+
+# ----------------------------------------------------------------------------------------------------
+def _pad(data: bytes, size_bytes: int) -> bytes:
+    """Return `data` followed by YAML comment lines, exactly `size_bytes` long in total.
+
+    The caller ensures `size_bytes` exceeds `len(data)`. Full lines are `_PADDING_LINE_BYTES`
+    long; a last line of one byte is a bare newline, which is still a blank line.
+    """
+    padded = _end_line(data)
+    if len(padded) > size_bytes:
+        # Only the newline that ends the payload does not fit; the padding is then that byte.
+        return data + b"\n"
+    remaining = size_bytes - len(padded)
+    line = b"#" + b"-" * (_PADDING_LINE_BYTES - 2) + b"\n"
+    full, tail = divmod(remaining, _PADDING_LINE_BYTES)
+    last = b"" if tail == 0 else b"\n" if tail == 1 else b"#" + b"-" * (tail - 2) + b"\n"
+    return padded + line * full + last
+
+
+# ----------------------------------------------------------------------------------------------------
+def _check_fault(fault: NoCloudFault, target: str, contents: Mapping[str, bytes]) -> None:
+    """Confirm that `contents` now has the fault, so the run tests what the scenario says.
+
+    Raises:
+        SeedBuildError: If the faulted file does not have the fault, which would be a bug in
+            `_apply_fault` rather than in the scenario.
+    """
+    data = contents.get(target)
+    match fault.type:
+        case "malformed-cloud-config":
+            applied = data is not None and not _parses_as_yaml(data)
+        case "missing-meta-data":
+            applied = data is None
+        case "empty-instance-id":
+            applied = data is not None and yaml.safe_load(data).get("instance-id") == ""
+        case "invalid-seed-content":
+            applied = data is not None and not _is_utf8(data)
+        case "oversized-input":
+            applied = data is not None and len(data) == fault.size_bytes
+    if not applied:
+        raise SeedBuildError(
+            f"{fault.type} did not take effect on {target}",
+            context={"fault": fault.type, "target": target},
+        )
+
+
+# ----------------------------------------------------------------------------------------------------
+def _parses_as_yaml(data: bytes) -> bool:
+    """Whether every YAML document in `data` parses."""
+    try:
+        for _ in yaml.safe_load_all(data):
+            pass
+    except yaml.YAMLError:
+        return False
+    return True
+
+
+# ----------------------------------------------------------------------------------------------------
+def _is_utf8(data: bytes) -> bool:
+    """Whether `data` decodes as UTF-8."""
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -216,9 +375,17 @@ def render_meta_data(seed: SeedSpec, ssh_public_key: str) -> bytes:
     if seed.local_hostname is not None:
         document["local-hostname"] = seed.local_hostname
     document["public-keys"] = [ssh_public_key]
+    return _dump_meta_data(document)
+
+
+# ----------------------------------------------------------------------------------------------------
+def _dump_meta_data(document: Mapping[str, object]) -> bytes:
+    """Serialize a `meta-data` document as UTF-8 YAML, keys in insertion order."""
     # Keep the insertion order, which follows NoCloud's examples. A large width keeps PyYAML from
     # folding long keys across lines.
-    rendered = yaml.safe_dump(document, sort_keys=False, default_flow_style=False, width=1 << 16)
+    rendered = yaml.safe_dump(
+        dict(document), sort_keys=False, default_flow_style=False, width=1 << 16
+    )
     return rendered.encode("utf-8")
 
 

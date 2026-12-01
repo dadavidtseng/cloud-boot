@@ -51,6 +51,7 @@ from .report import (
     RunReportV1,
     RunState,
     decide_outcome,
+    fault_record,
     image_identity,
     scenario_identity,
     seed_digests,
@@ -813,6 +814,7 @@ class RunCoordinator:
                     index=1,
                     instance_id=plan.seed.instance_id,
                     seed_digests=seed_digests(state.seed) if state.seed is not None else {},
+                    fault=fault_record(state.seed) if state.seed is not None else None,
                     stop_reason=state.stop_reason,
                     assertions=state.assertions,
                 )

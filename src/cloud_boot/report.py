@@ -38,6 +38,7 @@ __all__ = [
     "ArtifactReference",
     "BootResult",
     "FailureRecord",
+    "FaultRecord",
     "ImageIdentity",
     "Outcome",
     "RetentionRecord",
@@ -45,6 +46,7 @@ __all__ = [
     "RunState",
     "ScenarioIdentity",
     "decide_outcome",
+    "fault_record",
     "image_identity",
     "scenario_identity",
     "seed_digests",
@@ -182,6 +184,25 @@ class ImageIdentity(_ReportModel):
 
 
 # ----------------------------------------------------------------------------------------------------
+class FaultRecord(_ReportModel):
+    """A deliberate NoCloud fault as it was applied to a boot's seed media.
+
+    Attributes:
+        type: The fault type, such as `malformed-cloud-config`.
+        target: The NoCloud file it changed, such as `user-data`.
+        parameters: Its other settings, such as `size_bytes`; empty if it has none.
+        before_sha256: SHA-256 of the file as cloud-boot would have written it.
+        after_sha256: SHA-256 of the file on the media, or `None` if the fault removed it.
+    """
+
+    type: str
+    target: str
+    parameters: dict[str, int]
+    before_sha256: str
+    after_sha256: str | None
+
+
+# ----------------------------------------------------------------------------------------------------
 class BootResult(_ReportModel):
     """What happened during one boot plan.
 
@@ -190,7 +211,8 @@ class BootResult(_ReportModel):
         index: Its 1-based position in the run.
         instance_id: The NoCloud instance ID the plan boots with.
         seed_digests: SHA-256 of each NoCloud file on its seed media, by file name; empty if the
-            seed was never built.
+            seed was never built. With a fault, these are the faulted files.
+        fault: The NoCloud fault applied to this boot's seed, or `None`.
         stop_reason: How QEMU ended (`exited`, `terminated`, or `killed`), or `None` if QEMU
             never started or did not stop cleanly.
         assertions: One result per assertion, in declaration order.
@@ -200,6 +222,7 @@ class BootResult(_ReportModel):
     index: int
     instance_id: str | None
     seed_digests: dict[str, str]
+    fault: FaultRecord | None = None
     stop_reason: StopReason | None
     assertions: list[AssertionResult]
 
@@ -432,3 +455,18 @@ def image_identity(image: VerifiedImage) -> ImageIdentity:
 def seed_digests(seed: SeedArtifact) -> dict[str, str]:
     """Map each NoCloud file on the seed media to its SHA-256, keyed by file name."""
     return {entry.name: entry.sha256 for entry in seed.files}
+
+
+# ----------------------------------------------------------------------------------------------------
+def fault_record(seed: SeedArtifact) -> FaultRecord | None:
+    """Describe the fault applied to the seed media, or return `None` if there was none."""
+    fault = seed.fault
+    if fault is None:
+        return None
+    return FaultRecord(
+        type=fault.type,
+        target=fault.target,
+        parameters=dict(fault.parameters),
+        before_sha256=fault.before_sha256,
+        after_sha256=fault.after_sha256,
+    )

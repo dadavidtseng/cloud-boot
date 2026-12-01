@@ -278,14 +278,22 @@ def test_rejects_boots_that_are_not_a_list(tmp_path: Path) -> None:
     assert found == [("$.boots", "Input should be a valid list")]
 
 
-def test_rejects_fault_in_any_boot(tmp_path: Path) -> None:
+def test_keeps_each_boots_fault_with_that_boot(tmp_path: Path) -> None:
     document = MULTI_BOOT.replace(
-        "  - name: changed-instance\n", "  - name: changed-instance\n    fault: {type: x}\n"
+        "  - name: changed-instance\n",
+        "  - name: changed-instance\n    fault: {type: empty-instance-id}\n",
     )
 
-    assert issues(tmp_path, document + "fault: {type: y}\n") == [
-        ("$.fault", "NoCloud fault input is not supported yet"),
-        ("$.boots[1].fault", "NoCloud fault input is not supported yet"),
+    loaded = load_scenario(write(tmp_path, document))
+
+    assert loaded.boots[0].fault is None
+    assert loaded.boots[1].fault is not None
+    assert loaded.boots[1].fault.type == "empty-instance-id"
+
+
+def test_rejects_a_top_level_fault_with_boots(tmp_path: Path) -> None:
+    assert issues(tmp_path, MULTI_BOOT + "fault: {type: missing-meta-data}\n") == [
+        ("$", "Value error, 'fault' cannot be used with 'boots'; set them in each boot instead")
     ]
 
 

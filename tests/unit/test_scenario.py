@@ -306,15 +306,23 @@ seed:
     assert "$.seed.user_data.file: file does not exist or is not a regular file" in str(raised.value)
 
 
-def test_rejects_fault_input_until_typed_faults_exist(tmp_path: Path) -> None:
+def test_shorthand_fault_reaches_its_boot_plan(tmp_path: Path) -> None:
     source = write_scenario(tmp_path, VALID_SCENARIO + "fault: {type: missing-meta-data}\n")
+
+    loaded = load_scenario(source)
+
+    assert loaded.boots[0].fault is not None
+    assert loaded.boots[0].fault.type == "missing-meta-data"
+
+
+def test_rejects_unknown_fault_type_at_its_location(tmp_path: Path) -> None:
+    source = write_scenario(tmp_path, VALID_SCENARIO + "fault: {type: corrupt-disk}\n")
 
     with pytest.raises(ScenarioValidationError) as raised:
         load_scenario(source)
 
-    assert str(raised.value) == (
-        "invalid scenario: $.fault: NoCloud fault input is not supported yet"
-    )
+    assert [issue.field for issue in raised.value.issues] == ["$.fault"]
+    assert "corrupt-disk" in raised.value.issues[0].message
 
 
 def test_rejects_unsupported_assertion_with_precise_location(tmp_path: Path) -> None:

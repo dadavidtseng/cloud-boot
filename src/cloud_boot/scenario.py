@@ -70,8 +70,6 @@ _SECRET_MALFORMED = "secret reference must look like ${secret:NAME}, NAME being 
 _SECRET_ONLY_INLINE = "secret references are allowed only in inline payload text"
 _SECRET_IN_KEY = "secret references are not allowed in field names"
 
-_FAULT_UNSUPPORTED = "NoCloud fault input is not supported yet"
-
 # The JSON Schema dialect Pydantic generates.
 JSON_SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 
@@ -474,10 +472,10 @@ def load_scenario(
     """Load, validate, and normalize one scenario file.
 
     The checks run in order, and the first stage that finds problems raises with all of that
-    stage's issues: reading the file, parsing YAML, rejecting `fault` input (not supported
-    yet) and expanding `${secret:NAME}` references, schema validation, and payload file
-    checks. Either scenario form, the single-boot shorthand or the explicit `boots` list,
-    loads to the same `LoadedScenario.boots`.
+    stage's issues: reading the file, parsing YAML, expanding `${secret:NAME}` references,
+    schema validation (including typed NoCloud faults), and payload file checks. Either
+    scenario form, the single-boot shorthand or the explicit `boots` list, loads to the same
+    `LoadedScenario.boots`.
 
     The expanded scenario exists only in memory; nothing here writes it, and no issue message
     quotes a scenario value.
@@ -510,7 +508,7 @@ def load_scenario(
             [ScenarioIssue((), "all top-level field names must be strings")]
         )
 
-    issues = _find_faults(raw) + _expand_secret_references(
+    issues = _expand_secret_references(
         raw, os.environ if environ is None else environ, redactor or Redactor()
     )
     if issues:
@@ -532,24 +530,6 @@ def load_scenario(
         scenario=scenario,
         boots=boots,
     )
-
-
-# ----------------------------------------------------------------------------------------------------
-def _find_faults(raw: dict[str, object]) -> list[ScenarioIssue]:
-    """Report each `fault`, at the top level or in a boot; typed NoCloud faults come later.
-
-    Without this, a boot's `fault` would fail as an unknown field, which reads as a typo
-    rather than as a feature that does not exist yet.
-    """
-    issues: list[ScenarioIssue] = []
-    if "fault" in raw:
-        issues.append(ScenarioIssue(("fault",), _FAULT_UNSUPPORTED))
-    boots = raw.get("boots")
-    if isinstance(boots, list):
-        for index, boot in enumerate(boots):
-            if isinstance(boot, dict) and "fault" in boot:
-                issues.append(ScenarioIssue(("boots", index, "fault"), _FAULT_UNSUPPORTED))
-    return issues
 
 
 # ----------------------------------------------------------------------------------------------------

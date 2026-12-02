@@ -29,6 +29,7 @@ from pydantic import JsonValue
 from .artifacts import ArtifactError, RetentionPolicy, RunWorkspace, boot_directory
 from .assertions import AssertionResult, all_required_passed, block_all, run_assertions
 from .config import default_artifact_dir, default_cache_dir
+from .diagnostics import collect, wait_terminal
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import DEFAULT_BASE_URL, DEFAULT_TRUSTED_KEYRING, ImageStore, VerifiedImage
 from .models import BootPlan, ImageSpec
@@ -45,11 +46,14 @@ from .report import (
     REPORT_FILENAME,
     ArtifactReference,
     BootResult,
+    CloudInitStatus,
+    DiagnosticEntry,
     FailureRecord,
     Outcome,
     RetentionRecord,
     RunReportV1,
     RunState,
+    TimingMetric,
     decide_outcome,
     fault_record,
     image_identity,
@@ -101,15 +105,6 @@ RESOLVED_CONFIG_FILENAME = "resolved-config.redacted.json"
 # After a second signal, how long QEMU gets after SIGTERM before SIGKILL.
 ESCALATION_GRACE_SECONDS = 2.0
 _ESCALATION_POLL_SECONDS = 0.05
-# How much of a guest's stderr a collection warning keeps; a warning is one line in the report.
-_WARNING_DETAIL_BYTES = 512
-# `cloud-init status --wait` exits non-zero for error and degraded states, and the command is
-# missing on an image without cloud-init; either way the assertions judge the result.
-CLOUD_INIT_WAIT_SCRIPT = "cloud-init status --wait >/dev/null 2>&1\nexit 0\n"
-COLLECTED_LOGS = (
-    ("/var/log/cloud-init.log", "cloud-init.log"),
-    ("/var/log/cloud-init-output.log", "cloud-init-output.log"),
-)
 
 type Progress = Callable[[str, str], None]
 type WallClock = Callable[[], datetime]
@@ -281,6 +276,9 @@ class _RunState:
     image: VerifiedImage | None = None
     seed: SeedArtifact | None = None
     stop_reason: StopReason | None = None
+    cloud_init: CloudInitStatus | None = None
+    timings: list[TimingMetric] = field(default_factory=list)
+    diagnostics: list[DiagnosticEntry] = field(default_factory=list)
     assertions: list[AssertionResult] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
@@ -383,6 +381,8 @@ class RunCoordinator:
             `None` waits up to the run limit.
         configuration: The effective configuration and the source of each value, recorded
             in the report and in `resolved-config.redacted.json`.
+        log_archive: Also fetch the guest's `cloud-init collect-logs` archive, which is kept
+            only as a sensitive artifact.
     """
 
     def __init__(
@@ -394,8 +394,10 @@ class RunCoordinator:
         cancellation: CancellationToken | None = None,
         ssh_seconds: float | None = None,
         configuration: Mapping[str, JsonValue] | None = None,
+        log_archive: bool = False,
     ) -> None:
         self._deps = dependencies
+        self._log_archive = log_archive
         self._emit = progress if progress is not None else (lambda _phase, _message: None)
         self._emit_failed = False
         self._retention = retention if retention is not None else RetentionPolicy()
@@ -578,14 +580,19 @@ class RunCoordinator:
         capped = _DeadlineSession(guest, run_deadline, deps.clock)
 
         self._progress("cloud-init", "waiting for cloud-init to finish")
-        try:
-            capped.execute(CLOUD_INIT_WAIT_SCRIPT, (), timeout=float(scenario.timeout_seconds))
-        except ProcessTimeoutError as e:
+        observation = wait_terminal(
+            capped, deadline=run_deadline, clock=deps.clock, sleep=self._sleep
+        )
+        state.cloud_init = observation.status
+        if observation.error is not None:
+            raise observation.error
+        if observation.status.state == "timeout":
             raise RunTimeoutError(
                 "the run reached its time limit while waiting for cloud-init",
                 phase=ErrorPhase.VM,
                 context={"timeout_seconds": scenario.timeout_seconds},
-            ) from e
+            )
+        self._progress("cloud-init", observation.status.reason)
         self._advance(state, RunState.CLOUD_INIT_TERMINAL)
 
         self._advance(state, RunState.ASSERTING)
@@ -597,6 +604,13 @@ class RunCoordinator:
                 phase=ErrorPhase.ASSERTION,
                 context={"timeout_seconds": scenario.timeout_seconds},
             )
+
+    def _sleep(self, seconds: float) -> None:
+        """Wait between cloud-init polls, returning early on a termination signal."""
+        if self._cancellation is None:
+            time.sleep(seconds)
+        else:
+            self._cancellation.sleep(seconds)
 
     def _advance(self, state: _RunState, lifecycle: RunState) -> None:
         """Checkpoint a transition of the main phase, then stop here if a signal arrived."""
@@ -720,24 +734,23 @@ class RunCoordinator:
     def _collect(
         self, guest: GuestSession, workspace: RunWorkspace, boot_dir: str, state: _RunState
     ) -> None:
-        """Copy the cloud-init logs while the guest is still up; a failure is only a warning.
+        """Collect cloud-init's logs, diagnostics, and timings while the guest is still up.
 
-        `scp` writes into `transient/`, and the workspace imports each log redacted, so an
-        unredacted copy never lands in the evidence.
+        Nothing here fails the run: a log that cannot be copied becomes a warning, and every
+        other gap is recorded in the boot's diagnostics. See `cloud_boot.diagnostics.collect`.
         """
-        self._progress("collect", "copying cloud-init logs")
-        for remote, name in COLLECTED_LOGS:
-            staged = workspace.transient_dir / f"collected-{name}"
-            try:
-                result = guest.copy_from(remote, staged, timeout=COLLECTION_TIMEOUT_SECONDS)
-                if result.exit_status == 0:
-                    workspace.import_text(f"{boot_dir}/{name}", staged)
-            except CloudBootError as e:
-                state.warnings.append(f"could not collect {remote}: {e.message}")
-                continue
-            if result.exit_status != 0:
-                detail = result.stderr_tail(_WARNING_DETAIL_BYTES).strip()
-                state.warnings.append(f"could not collect {remote}: {detail or result.exit_status}")
+        self._progress("collect", "collecting cloud-init logs and diagnostics")
+        collected = collect(
+            guest,
+            workspace,
+            boot_dir,
+            status=state.cloud_init,
+            include_archive=self._log_archive,
+            timeout=COLLECTION_TIMEOUT_SECONDS,
+        )
+        state.diagnostics = collected.entries
+        state.timings = collected.timings
+        state.warnings.extend(collected.warnings)
 
     def _finish(self, state: _RunState, failure: CloudBootError | None) -> RunResult:
         """Record the terminal state, then write the final report; runs after every cleanup.
@@ -814,6 +827,9 @@ class RunCoordinator:
                     index=1,
                     instance_id=plan.seed.instance_id,
                     seed_digests=seed_digests(state.seed) if state.seed is not None else {},
+                    cloud_init=state.cloud_init,
+                    timings=state.timings,
+                    diagnostics=state.diagnostics,
                     fault=fault_record(state.seed) if state.seed is not None else None,
                     stop_reason=state.stop_reason,
                     assertions=state.assertions,

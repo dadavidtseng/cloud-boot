@@ -53,6 +53,9 @@ SUCCESS_EVENTS = [
     "assert:package",
     "copy:cloud-init.log",
     "copy:cloud-init-output.log",
+    "diag:query",
+    "diag:analyze",
+    "diag:journal",
     "shutdown",
     "stop",
     "destroy",
@@ -76,9 +79,13 @@ def test_successful_run_exits_0_and_cleans_up_in_reverse_order(
     assert report["artifacts"] == [
         {"path": path, "retention": "durable"}
         for path in (
+            "boots/001-boot/cloud-init-analyze.json",
             "boots/001-boot/cloud-init-output.log",
+            "boots/001-boot/cloud-init-query.json",
+            "boots/001-boot/cloud-init-status.json",
             "boots/001-boot/cloud-init.log",
             "boots/001-boot/console.log",
+            "boots/001-boot/journal.log",
             "boots/001-boot/qemu-command.json",
             "boots/001-boot/qemu.stderr.log",
             "events.ndjson",
@@ -162,7 +169,7 @@ def test_assertion_failure_is_exit_7_and_still_collects_and_shuts_down(
     assert (result.exit_code, result.outcome) == (7, "failed")
     assert harness.report()["exit_code"] == 7
     assert [entry.status for entry in result.assertions] == ["passed", "failed", "passed"]
-    assert harness.events[-5:] == SUCCESS_EVENTS[-5:]
+    assert harness.events[-8:] == SUCCESS_EVENTS[-8:]
 
 
 def test_cloud_init_timeout_still_collects_diagnostics(
@@ -176,7 +183,7 @@ def test_cloud_init_timeout_still_collects_diagnostics(
     assert result.failure is not None
     assert "waiting for cloud-init" in result.failure.message
     assert result.failure.phase == ErrorPhase.VM
-    assert harness.events[-5:] == SUCCESS_EVENTS[-5:]
+    assert harness.events[-8:] == SUCCESS_EVENTS[-8:]
 
 
 def test_cleanup_failure_never_replaces_the_outcome(

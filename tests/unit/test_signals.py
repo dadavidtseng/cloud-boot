@@ -295,6 +295,9 @@ def test_first_signal_checkpoints_cleans_up_in_order_and_exits_with_its_code(
         "wait_ready",
         "copy:cloud-init.log",
         "copy:cloud-init-output.log",
+        "diag:query",
+        "diag:analyze",
+        "diag:journal",
         "shutdown",
         "stop",
         "destroy",
@@ -319,7 +322,15 @@ def test_a_signal_during_cleanup_does_not_cut_cleanup_short(
     result = harness.run(scenario)
 
     assert result.exit_code == ExitCode.SIGINT
-    assert harness.events[-4:] == ["copy:cloud-init-output.log", "shutdown", "stop", "destroy"]
+    assert harness.events[-7:] == [
+        "copy:cloud-init-output.log",
+        "diag:query",
+        "diag:analyze",
+        "diag:journal",
+        "shutdown",
+        "stop",
+        "destroy",
+    ]
     # The main phase had finished, so its assertions keep their real results.
     assert [a.status for a in report(harness).boots[0].assertions] == ["passed"] * 3
 

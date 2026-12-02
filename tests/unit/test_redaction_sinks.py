@@ -291,6 +291,10 @@ class LeakyGuest:
         target.write_text(f"{remote}: runcmd export TOKEN={SECRET}\n")
         return GuestResult(exit_status=0, stdout=b"", stderr=b"", duration_seconds=0.1)
 
+    def execute(self, script: str, args: Any = (), *, timeout: float = 60.0) -> GuestResult:
+        # Other diagnostics are covered in test_diagnostics.py; here the guest has no tools.
+        return GuestResult(exit_status=3, stdout=b"", stderr=b"", duration_seconds=0.1)
+
 
 def test_collected_guest_logs_are_staged_then_imported_redacted(
     tmp_path: Path, redactor: Redactor, workspace: RunWorkspace

@@ -77,6 +77,12 @@ reference is for contributors and includes private members.
 .. automodule:: cloud_boot.assertions
 ```
 
+## Cloud-init diagnostics
+
+```{eval-rst}
+.. automodule:: cloud_boot.diagnostics
+```
+
 ## Run workspace
 
 ```{eval-rst}

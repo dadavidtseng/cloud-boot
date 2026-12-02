@@ -100,12 +100,14 @@ class RunContext:
         retention: What happens to sensitive artifacts when the run ends.
         cancellation: Records termination signals; the runner passes it to every wait.
         config: The resolved configuration; `None` uses the built-in defaults.
+        log_archive: Whether to fetch the guest's `cloud-init collect-logs` archive.
     """
 
     redactor: Redactor
     retention: RetentionPolicy = field(default_factory=RetentionPolicy)
     cancellation: CancellationToken = field(default_factory=CancellationToken)
     config: ResolvedConfig | None = None
+    log_archive: bool = False
 
 
 # Builds the runner for one invocation from its progress callback, environment, and context.
@@ -388,6 +390,12 @@ def build_parser(*, stdout: _TextSink, stderr: _TextSink) -> argparse.ArgumentPa
         help="with --retain-sensitive-artifacts, keep them only if the run does not pass",
     )
     run.add_argument(
+        "--collect-log-archive",
+        action="store_true",
+        help="also fetch the guest's cloud-init collect-logs archive; it cannot be redacted, so "
+        "it is kept only with --retain-sensitive-artifacts",
+    )
+    run.add_argument(
         "--log-format",
         choices=("text", "json"),
         default="text",
@@ -421,6 +429,7 @@ def _production_runner(progress: Progress, environ: Mapping[str, str], context: 
         cancellation=context.cancellation,
         ssh_seconds=config.ssh_seconds,
         configuration=config.report_values(),
+        log_archive=context.log_archive,
     )
 
 
@@ -498,7 +507,7 @@ def main(
     )
     console.debug("cli", f"redacting secrets from: {', '.join(secret_names) or 'none'}")
     try:
-        context = RunContext(redactor, retention)
+        context = RunContext(redactor, retention, log_archive=args.collect_log_archive)
         overrides = CliOverrides(
             cache_dir=args.cache_dir.absolute() if args.cache_dir else None,
             artifact_dir=args.artifact_dir.absolute() if args.artifact_dir else None,

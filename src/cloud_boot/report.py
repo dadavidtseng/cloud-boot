@@ -22,7 +22,15 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, JsonValue, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 from .artifacts import Retention, RunWorkspace
 from .assertions import AssertionResult, all_required_passed
@@ -37,6 +45,9 @@ __all__ = [
     "REPORT_FILENAME",
     "ArtifactReference",
     "BootResult",
+    "CloudInitState",
+    "CloudInitStatus",
+    "DiagnosticEntry",
     "FailureRecord",
     "FaultRecord",
     "ImageIdentity",
@@ -45,6 +56,8 @@ __all__ = [
     "RunReportV1",
     "RunState",
     "ScenarioIdentity",
+    "TimingKind",
+    "TimingMetric",
     "decide_outcome",
     "fault_record",
     "image_identity",
@@ -184,6 +197,94 @@ class ImageIdentity(_ReportModel):
 
 
 # ----------------------------------------------------------------------------------------------------
+# How cloud-init ended, or why that is unknown. `done`, `degraded`, `error`, and `disabled` are
+# cloud-init's own terminal states; `running` is only seen while waiting.
+type CloudInitState = Literal[
+    "done",
+    "degraded",
+    "error",
+    "disabled",
+    "running",
+    "timeout",
+    "transport-unavailable",
+    "unavailable",
+]
+
+
+# ----------------------------------------------------------------------------------------------------
+class CloudInitStatus(_ReportModel):
+    """cloud-init's state at the end of the wait, with the fields its status command reported.
+
+    Attributes:
+        state: The terminal state; `timeout`, `transport-unavailable`, or `unavailable` when
+            cloud-init could not be observed to finish.
+        polls: How many status polls ran.
+        reason: One line explaining `state`.
+        format: `json`, or `text` for an older cloud-init; `None` if nothing was parsed.
+        status: cloud-init's `status` value, such as `done`.
+        extended_status: Its `extended_status`, such as `degraded done`; `None` if not reported.
+        datasource: The datasource it reported, such as `nocloud`.
+        boot_status_code: Why cloud-init ran or not, such as `enabled-by-generator`.
+        errors: How many errors it reported.
+        recoverable_errors: How many recoverable errors (warnings and the like) it reported.
+    """
+
+    state: CloudInitState
+    polls: int
+    reason: str
+    format: Literal["json", "text"] | None = None
+    status: str | None = None
+    extended_status: str | None = None
+    datasource: str | None = None
+    boot_status_code: str | None = None
+    errors: int | None = None
+    recoverable_errors: int | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+# `stage` is a cloud-init boot stage, `module` a config module within one, `event` any other
+# measured step, and `total` the whole of cloud-init's work in the boot.
+type TimingKind = Literal["stage", "module", "event", "total"]
+
+
+# ----------------------------------------------------------------------------------------------------
+class TimingMetric(_ReportModel):
+    """How long one cloud-init step took in the guest, from `cloud-init analyze dump`.
+
+    Attributes:
+        name: The step, such as `init-network` or `modules-config/config-ssh`.
+        kind: `stage`, `module`, `event`, or `total`.
+        seconds: Its duration in seconds.
+        result: cloud-init's result for it, such as `SUCCESS`; `None` if not reported.
+    """
+
+    name: str
+    kind: TimingKind
+    seconds: float
+    result: str | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+class DiagnosticEntry(_ReportModel):
+    """One piece of guest diagnostic evidence, and whether it was collected.
+
+    Attributes:
+        name: What it is, such as `cloud-init-analyze` or `journal`.
+        status: `collected`; `unavailable` when the guest lacks the command or permission; or
+            `failed` when collecting it went wrong.
+        path: The run-relative file, when collected.
+        reason: Why it is not collected.
+        retention: `sensitive` for the raw log archive, which redaction cannot scan.
+    """
+
+    name: str
+    status: Literal["collected", "unavailable", "failed"]
+    path: str | None = None
+    reason: str | None = None
+    retention: Literal["durable", "sensitive"] = "durable"
+
+
+# ----------------------------------------------------------------------------------------------------
 class FaultRecord(_ReportModel):
     """A deliberate NoCloud fault as it was applied to a boot's seed media.
 
@@ -213,6 +314,9 @@ class BootResult(_ReportModel):
         seed_digests: SHA-256 of each NoCloud file on its seed media, by file name; empty if the
             seed was never built. With a fault, these are the faulted files.
         fault: The NoCloud fault applied to this boot's seed, or `None`.
+        cloud_init: How cloud-init ended, or `None` if the run never waited for it.
+        timings: cloud-init's stage and module timings; empty when unavailable.
+        diagnostics: The guest evidence collected, or why each piece is missing.
         stop_reason: How QEMU ended (`exited`, `terminated`, or `killed`), or `None` if QEMU
             never started or did not stop cleanly.
         assertions: One result per assertion, in declaration order.
@@ -223,6 +327,9 @@ class BootResult(_ReportModel):
     instance_id: str | None
     seed_digests: dict[str, str]
     fault: FaultRecord | None = None
+    cloud_init: CloudInitStatus | None = None
+    timings: list[TimingMetric] = Field(default_factory=list)
+    diagnostics: list[DiagnosticEntry] = Field(default_factory=list)
     stop_reason: StopReason | None
     assertions: list[AssertionResult]
 

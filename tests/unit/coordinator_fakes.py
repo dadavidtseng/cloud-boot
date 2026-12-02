@@ -19,10 +19,16 @@ from cloud_boot.assertions import (
     PACKAGE_SCRIPT,
 )
 from cloud_boot.coordinator import (
-    CLOUD_INIT_WAIT_SCRIPT,
     RunCoordinator,
     RunDependencies,
     RunResult,
+)
+from cloud_boot.diagnostics import (
+    ANALYZE_SCRIPT,
+    JOURNAL_SCRIPT,
+    LOG_ARCHIVE_SCRIPT,
+    QUERY_SCRIPT,
+    STATUS_POLL_SCRIPT,
 )
 from cloud_boot.image_store import VerifiedImage
 from cloud_boot.models import BootPlan, ImageSpec
@@ -61,6 +67,17 @@ assertions:
     type: package-installed
     name: openssh-server
 """
+
+
+CLOUD_INIT_DONE = {"status": "done", "extended_status": "done", "datasource": "nocloud"}
+ANALYZE_EVENTS = [
+    {"name": "init-local", "event_type": "start", "timestamp": 10.0},
+    {"name": "init-local", "event_type": "finish", "timestamp": 10.5, "result": "SUCCESS"},
+    {"name": "modules-final", "event_type": "start", "timestamp": 12.0},
+    {"name": "modules-final/config-scripts-user", "event_type": "start", "timestamp": 12.1},
+    {"name": "modules-final/config-scripts-user", "event_type": "finish", "timestamp": 12.3},
+    {"name": "modules-final", "event_type": "finish", "timestamp": 13.0, "result": "SUCCESS"},
+]
 
 
 class FakeClock:
@@ -189,8 +206,20 @@ class Harness:
         return 1
 
     def execute(self, script: str, args: Sequence[str] = (), *, timeout: float = 60.0) -> GuestResult:
-        if script == CLOUD_INIT_WAIT_SCRIPT:
+        if script == STATUS_POLL_SCRIPT:
             self._step("cloud-init")
+            return guest(stdout=json.dumps(CLOUD_INIT_DONE).encode())
+        diagnostic = {
+            QUERY_SCRIPT: ("diag:query", b'{"platform": "nocloud"}\n'),
+            ANALYZE_SCRIPT: ("diag:analyze", json.dumps(ANALYZE_EVENTS).encode()),
+            JOURNAL_SCRIPT: ("diag:journal", b"[    5.000000] cloud-init[600]: done\n"),
+            LOG_ARCHIVE_SCRIPT: ("diag:archive", b"/tmp/tmp.x/logs.tar.gz\n"),
+        }.get(script)
+        if diagnostic is not None:
+            self._step(diagnostic[0])
+            return guest(stdout=diagnostic[1])
+        if script.startswith('rm -rf -- "$(dirname'):
+            self._step("diag:archive-cleanup")
             return guest()
         name = {
             CLOUD_INIT_STATUS_SCRIPT: "assert:cloud-init",

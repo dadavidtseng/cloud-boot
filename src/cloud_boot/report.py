@@ -36,6 +36,7 @@ from .artifacts import Retention, RunWorkspace
 from .assertions import AssertionResult, all_required_passed
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import VerifiedImage
+from .models import NetworkMode
 from .scenario import LoadedScenario
 from .seed import SeedArtifact
 from .vm import StopReason
@@ -440,6 +441,7 @@ class RunReportV1(_ReportModel):
         duration_seconds: Elapsed time so far, measured on a monotonic clock.
         outcome: `passed`, `failed`, or `error`; `None` while the run is unfinished.
         exit_code: The exit code the run ends with; `None` while the run is unfinished.
+        network_mode: The guest network mode every boot used, `nat` or `restricted`.
         boots: One result per boot plan, in order.
         artifacts: Every file in the run directory when the report was written, except the
             report itself, sorted by path. Files the retention policy removed are not listed.
@@ -461,6 +463,7 @@ class RunReportV1(_ReportModel):
     duration_seconds: float
     outcome: Outcome | None
     exit_code: int | None
+    network_mode: NetworkMode | None = None
     boots: list[BootResult]
     artifacts: list[ArtifactReference]
     configuration: dict[str, JsonValue] | None = None

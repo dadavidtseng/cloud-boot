@@ -286,7 +286,7 @@ def test_mid_run_report_on_disk_is_valid_and_names_the_last_state(
     assert (snapshot.outcome, snapshot.exit_code, snapshot.finished_at) == (None, None, None)
     listed = {reference.path: reference.retention for reference in snapshot.artifacts}
     assert listed["boots/001-boot/console.log"] == "durable"
-    assert listed["transient/seed.iso"] == "sensitive"
+    assert listed["transient/seed-001/seed.iso"] == "sensitive"
     assert listed["transient/overlay.qcow2"] == "sensitive"
 
 
@@ -294,7 +294,7 @@ def test_mid_run_report_on_disk_is_valid_and_names_the_last_state(
     ("step", "error", "state", "exit_code", "last_reached"),
     [
         ("image", ImageStoreError("checksum mismatch"), "failed", 4, "preflighted"),
-        ("seed", SeedBuildError("payload missing"), "failed", 4, "image_ready"),
+        ("seed", SeedBuildError("payload missing"), "failed", 4, "run_prepared"),
         ("start", SshTransportError("no qemu"), "failed", 6, "run_prepared"),
         ("wait_ready", SshTransportError("unreachable"), "failed", 6, "stopping"),
         ("wait_ready", KeyboardInterrupt(), "interrupted", 130, "stopping"),
@@ -377,19 +377,21 @@ def test_sensitive_assets_follow_the_policy_and_the_report_says_so(
     run(harness, scenario, policy)
 
     assert harness.workspace is not None
-    seed = harness.workspace.transient_dir / "seed.iso"
+    seed = harness.workspace.transient_dir / "seed-001" / "seed.iso"
     report = stored_report(harness)
     sensitive = {ref.path for ref in report.artifacts if ref.retention == "sensitive"}
     assert report.retention.retain_sensitive_artifacts is policy.retain_sensitive
     assert report.retention.cleanup is policy.cleanup_on_success
     if kept:
         assert seed.exists()
-        assert {"transient/seed.iso", "transient/overlay.qcow2"} <= sensitive
+        assert {"transient/seed-001/seed.iso", "transient/overlay.qcow2"} <= sensitive
         assert report.retention.removed == []
     else:
         assert not seed.exists()
         assert sensitive == set()
-        assert {"transient/seed.iso", "transient/overlay.qcow2"} <= set(report.retention.removed)
+        assert {"transient/seed-001/seed.iso", "transient/overlay.qcow2"} <= set(
+            report.retention.removed
+        )
     assert_lists_only_existing_files(harness, report)
     # Durable evidence survives either way.
     assert {"boots/001-boot/console.log", "events.ndjson"} <= {ref.path for ref in report.artifacts}

@@ -132,7 +132,7 @@ seed:
     [
         ("unknown: value\n", "$.unknown"),
         ("timeout_seconds: 0\n", "$.timeout_seconds"),
-        ("network_mode: restricted\n", "$.network_mode"),
+        ("network_mode: none\n", "$.network_mode"),
     ],
 )
 def test_reports_invalid_field_location(tmp_path: Path, fragment: str, location: str) -> None:

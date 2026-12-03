@@ -260,7 +260,7 @@ def test_qemu_argv_rejects_invalid_ssh_port(tmp_path: Path, port: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("field", "value"), [("name", "bad,name"), ("name", ""), ("network_mode", "restricted")]
+    ("field", "value"), [("name", "bad,name"), ("name", ""), ("network_mode", "none")]
 )
 def test_launch_spec_rejects_unsafe_name_and_unsupported_network(
     tmp_path: Path, field: str, value: str

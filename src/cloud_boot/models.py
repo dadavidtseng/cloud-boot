@@ -95,9 +95,9 @@ type PositiveTimeout = Annotated[StrictInt, Field(ge=1, le=3600)]
 type CpuCount = Annotated[StrictInt, Field(ge=1, le=16)]
 type MemoryMiB = Annotated[StrictInt, Field(ge=512, le=32768)]
 
-# The guest's network mode, shared with the VM backend so both change together; Task 22
-# adds "restricted".
-type NetworkMode = Literal["nat"]
+# The guest's network mode, shared with the VM backend so both change together. `nat` lets
+# the guest reach outside networks; `restricted` isolates it, keeping DHCP and the SSH forward.
+type NetworkMode = Literal["nat", "restricted"]
 
 # A DNS host name (RFC 1123): dot-separated labels of 1-63 letters, digits, or hyphens, each
 # starting and ending with a letter or digit. The 253-character total is checked separately.
@@ -734,8 +734,9 @@ class ScenarioV1(StrictModel):
         description: Free text for readers; no code reads it.
         image: Which Ubuntu cloud image to boot (a VM disk image, not a container image).
         resources: Virtual CPU, memory, and disk for the guest.
-        network_mode: Guest networking; only `nat` (QEMU user networking). It is not yet passed
-            to the VM backend, which also defaults to `nat`.
+        network_mode: Guest networking through QEMU user mode: `nat` (the default) lets the
+            guest reach outside networks, as package installs need; `restricted` keeps only DHCP
+            and the SSH forward, so the guest cannot reach the host or any outside network.
         timeout_seconds: Limit for the whole run: every boot, waiting for cloud-init, and
             assertions.
         seed: Shorthand form: contents of the NoCloud seed disk.

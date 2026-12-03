@@ -19,7 +19,8 @@ import pytest
 
 from cloud_boot.artifacts import EVENTS_FILENAME, ArtifactError, RunWorkspace
 from cloud_boot.cli import RunContext, _production_runner
-from cloud_boot.coordinator import RunCoordinator, _RunState, production_dependencies
+from cloud_boot.coordinator import RunCoordinator, _BootState, _RunState, production_dependencies
+from cloud_boot.models import BootPlan
 from cloud_boot.process import CommandRunner, CommandSpec, StreamSinks
 from cloud_boot.redact import REDACTED, Redactor
 from cloud_boot.scenario import LoadedScenario
@@ -306,8 +307,11 @@ def test_collected_guest_logs_are_staged_then_imported_redacted(
     guest = LeakyGuest()
     # _collect only touches the workspace and warnings; the scenario is never read.
     state = _RunState(cast(LoadedScenario, None), workspace, datetime.now(UTC), 0.0)
+    plan = BootPlan.model_validate(
+        {"name": "boot", "seed": {"instance_id": "i-1", "user_data": {"inline": "#cloud-config"}}}
+    )
 
-    coordinator._collect(guest, workspace, "boots/001-boot", state)
+    coordinator._collect(guest, state, _BootState(plan, 1))
 
     assert state.warnings == []
     # scp only ever wrote inside transient/, never into the evidence directory.

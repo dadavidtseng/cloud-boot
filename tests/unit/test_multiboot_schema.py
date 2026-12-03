@@ -568,15 +568,11 @@ def run_cli(scenario: Path, environ: Mapping[str, str]) -> tuple[int, str, list[
     return code, stderr.getvalue(), calls
 
 
-def test_cli_rejects_more_than_one_boot_before_running(tmp_path: Path) -> None:
-    source = write(tmp_path, MULTI_BOOT)
+def test_cli_hands_every_boot_to_the_runner(tmp_path: Path) -> None:
+    code, _, calls = run_cli(write(tmp_path, MULTI_BOOT), {})
 
-    code, stderr, calls = run_cli(source, {})
-
-    assert (code, calls) == (ExitCode.VALIDATION, [])
-    assert stderr == (
-        f"ERROR validation: {source} lists 2 boots; running more than one boot is not supported yet\n"
-    )
+    assert code == 0
+    assert [boot.name for boot in calls[0][0].boots] == ["first-boot", "changed-instance"]
 
 
 def test_cli_runs_a_single_explicit_boot(tmp_path: Path) -> None:

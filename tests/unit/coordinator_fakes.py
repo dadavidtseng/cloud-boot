@@ -165,6 +165,7 @@ class Harness:
         self, plan: BootPlan, public_key: str, scenario_dir: Path, output_dir: Path
     ) -> SeedArtifact:
         self._step("seed")
+        output_dir.mkdir(parents=True, exist_ok=True)
         path = output_dir / "seed.iso"
         path.write_bytes(b"iso")
         return SeedArtifact(path, (SeedFile("meta-data", "a" * 64, 1),))

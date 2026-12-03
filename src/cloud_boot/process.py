@@ -243,6 +243,14 @@ class CancellationToken:
         """Mark the start of cleanup: from now on, only an escalation aborts waits."""
         self._in_cleanup = True
 
+    def leave_cleanup(self) -> None:
+        """Mark the end of a cleanup between boots: a first signal again aborts waits.
+
+        A multi-boot run stops each boot's guest as cleanup, so a first signal cannot cut that
+        boot's log collection short, then resumes normal work for the next boot.
+        """
+        self._in_cleanup = False
+
     @property
     def should_abort(self) -> bool:
         """Whether the current wait should stop: any signal before cleanup, a second during it."""

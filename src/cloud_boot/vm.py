@@ -77,6 +77,8 @@ _POLL_INTERVAL_SECONDS = 0.05
 _PORT_CONFLICT_MARKER = b"Could not set up host forwarding rule"
 # No "," or "=", so a name cannot add QEMU suboptions.
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+# Extra `-netdev user` options for each network mode.
+_NETWORK_OPTIONS: dict[str, str] = {"nat": "", "restricted": ",restrict=on"}
 
 type ConsoleSink = ByteWriter | Callable[[bytes], object]
 type PortAllocator = Callable[[], int]
@@ -138,7 +140,8 @@ class VmLaunchSpec:
         resources: vCPU, memory, and disk bounds.
         console: Sink receiving every byte of the serial console.
         name: QEMU guest name; restricted so it cannot inject QEMU option separators.
-        network_mode: Only `nat` (QEMU user networking) is supported by this backend.
+        network_mode: `nat` lets the guest reach outside networks through QEMU user
+            networking; `restricted` isolates it, keeping only DHCP and the SSH forward.
     """
 
     disk: DiskArtifact
@@ -149,7 +152,7 @@ class VmLaunchSpec:
     network_mode: NetworkMode = "nat"
 
     def __post_init__(self) -> None:
-        if self.network_mode != "nat":
+        if self.network_mode not in _NETWORK_OPTIONS:
             raise ValueError(f"unsupported network mode: {self.network_mode!r}")
         if not _NAME_PATTERN.fullmatch(self.name):
             raise ValueError("VM name must be 1-64 lowercase letters, digits, '.', '_', or '-'")
@@ -224,7 +227,10 @@ def build_qemu_argv(
     """Assemble the deterministic QEMU argument array for one launch.
 
     The guest gets KVM with the host CPU model, virtio disks, the serial console on stdout, no
-    display or monitor, and QEMU user networking whose only host forward is loopback SSH.
+    display or monitor, and QEMU user networking whose only host forward is loopback SSH. In
+    `restricted` mode the network also gets `restrict=on`: the guest still gets an address from
+    QEMU's DHCP and the SSH forward still works, since explicit forwards are exempt, but the
+    guest cannot reach the host or any outside network.
 
     Args:
         spec: Disk, seed, resources, and guest name for the launch.
@@ -267,7 +273,7 @@ def build_qemu_argv(
         "-drive",
         f"file={_option_path(spec.seed_image)},if=virtio,format=raw,readonly=on",
         "-netdev",
-        f"user,id=net0,hostfwd=tcp:{SSH_HOST}:{ssh_port}-:22",
+        f"user,id=net0{_NETWORK_OPTIONS[spec.network_mode]},hostfwd=tcp:{SSH_HOST}:{ssh_port}-:22",
         "-device",
         "virtio-net-pci,netdev=net0",
     )

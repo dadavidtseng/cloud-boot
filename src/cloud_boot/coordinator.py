@@ -262,10 +262,43 @@ class RunResult:
 
 # ----------------------------------------------------------------------------------------------------
 @dataclass(slots=True)
+class _BootState:
+    """What one boot plan has done so far; a boot that never started keeps its defaults.
+
+    Attributes:
+        plan: The boot plan.
+        index: Its 1-based position, which also numbers its artifact directory.
+        seed: Its seed media, once built.
+        stop_reason: How QEMU ended for this boot.
+        cloud_init: How cloud-init ended in this boot.
+        timings: cloud-init's timings for this boot.
+        diagnostics: The guest evidence collected after this boot.
+        assertions: This boot's assertion results.
+    """
+
+    plan: BootPlan
+    index: int
+    seed: SeedArtifact | None = None
+    stop_reason: StopReason | None = None
+    cloud_init: CloudInitStatus | None = None
+    timings: list[TimingMetric] = field(default_factory=list)
+    diagnostics: list[DiagnosticEntry] = field(default_factory=list)
+    assertions: list[AssertionResult] = field(default_factory=list)
+
+    @property
+    def directory(self) -> str:
+        """The boot's run-relative artifact directory, such as `boots/002-changed-instance`."""
+        return boot_directory(self.index, self.plan.name)
+
+
+# ----------------------------------------------------------------------------------------------------
+@dataclass(slots=True)
 class _RunState:
     """What the run is and has learned so far, so a run that fails midway still reports it.
 
     The first four fields identify the run and never change; the rest grow as it proceeds.
+    `boots` holds one entry per boot plan, in order, from the start, so the report always lists
+    every declared boot; `current` is the boot in progress, if any.
     """
 
     loaded: LoadedScenario
@@ -274,14 +307,15 @@ class _RunState:
     started: float
     lifecycle: RunState = RunState.CREATED
     image: VerifiedImage | None = None
-    seed: SeedArtifact | None = None
-    stop_reason: StopReason | None = None
-    cloud_init: CloudInitStatus | None = None
-    timings: list[TimingMetric] = field(default_factory=list)
-    diagnostics: list[DiagnosticEntry] = field(default_factory=list)
-    assertions: list[AssertionResult] = field(default_factory=list)
+    boots: list[_BootState] = field(default_factory=list)
+    current: _BootState | None = None
     warnings: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+
+    @property
+    def assertions(self) -> list[AssertionResult]:
+        """Every boot's assertion results, in boot order."""
+        return [result for boot in self.boots for result in boot.assertions]
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -406,7 +440,7 @@ class RunCoordinator:
         self._configuration = dict(configuration) if configuration is not None else None
 
     def run(self, loaded: LoadedScenario) -> RunResult:
-        """Run the scenario's single boot and return its exit code and evidence location.
+        """Run every boot of the scenario and return the exit code and evidence location.
 
         A failure in preflight or while creating the run directory returns at once, with no run
         directory and no report. After that, every lifecycle transition is checkpointed,
@@ -421,6 +455,7 @@ class RunCoordinator:
             return RunResult(e.exit_code, "error", None, None, e)
         self._progress("workspace", f"writing evidence to {workspace.path}")
         state = _RunState(loaded, workspace, self._deps.wall_clock(), self._deps.clock())
+        state.boots = [_BootState(plan, index) for index, plan in enumerate(loaded.boots, 1)]
         if self._configuration is not None:
             try:
                 workspace.write_json_atomic(RESOLVED_CONFIG_FILENAME, self._configuration)
@@ -444,13 +479,15 @@ class RunCoordinator:
         except Exception as e:
             failure = UnexpectedRunError(e)
         failure = self._prefer_interruption(failure)
-        if failure is not None and not state.assertions:
+        if failure is not None:
             # Every declared assertion appears in the report; those that never ran are blocked.
-            state.assertions = block_all(
-                loaded.boots[0].assertions,
-                boot=loaded.boots[0].name,
-                reason=f"not run: {failure.message}",
-            )
+            for boot in state.boots:
+                if not boot.assertions:
+                    boot.assertions = block_all(
+                        boot.plan.assertions,
+                        boot=boot.plan.name,
+                        reason=f"not run: {failure.message}",
+                    )
         passed = failure is None and all_required_passed(state.assertions)
         state.removed, warnings = workspace.apply_retention(
             keep_sensitive=self._retention.keeps_sensitive(passed=passed)
@@ -501,6 +538,7 @@ class RunCoordinator:
                     "state": lifecycle.value,
                     "at": self._deps.wall_clock().isoformat(),
                     "elapsed_seconds": round(max(0.0, self._deps.clock() - state.started), 3),
+                    "boot": state.current.plan.name if state.current is not None else None,
                 }
             )
             write_report(state.workspace, self._build_report(state, failure=None))
@@ -514,13 +552,16 @@ class RunCoordinator:
         state: _RunState,
         cleanup: contextlib.ExitStack,
     ) -> None:
-        """Run the steps in order, registering each resource's cleanup as soon as it exists.
+        """Prepare the run's shared resources, then run each boot in order on the same overlay.
 
-        Cleanups run in reverse order, so the console closes after QEMU stops and the run key is
-        removed last. Each one goes through `_run_quietly`, so its failure is only a warning.
+        The run key and the overlay are created once and registered for cleanup at once; the
+        overlay is never recreated, so each boot sees what the previous ones left on the disk.
+        Each boot has its own cleanups, which stop its guest before the next boot builds its
+        seed, so seed media only ever changes while QEMU is stopped. One time limit covers every
+        boot. Assertion failures do not stop later boots; any error stops the run, and the
+        boots after it are reported with their assertions blocked.
         """
         scenario = loaded.scenario
-        plan = loaded.boots[0]
         deps = self._deps
         self._stop_if_cancelled()  # A signal may have arrived during preflight.
 
@@ -529,15 +570,11 @@ class RunCoordinator:
         state.image = image
         self._advance(state, RunState.IMAGE_READY)
 
-        self._progress("prepare", "creating the run key, seed media, and overlay")
+        self._progress("prepare", "creating the run key and overlay")
         identity = deps.create_identity(
             workspace.transient_dir, self._deadline_in(PREPARATION_TIMEOUT_SECONDS)
         )
         cleanup.callback(self._run_quietly, state, "remove the run key", identity.destroy)
-        seed = deps.build_seed(
-            plan, identity.public_key, loaded.source_path.parent, workspace.transient_dir
-        )
-        state.seed = seed
         disk = deps.vm_backend.prepare(
             image,
             workspace.transient_dir,
@@ -546,23 +583,69 @@ class RunCoordinator:
         )
         self._advance(state, RunState.RUN_PREPARED)
 
-        boot_dir = boot_directory(1, plan.name)
+        run_deadline = deps.clock() + scenario.timeout_seconds
+        token = self._cancellation
+        for boot in state.boots:
+            self._stop_if_cancelled()
+            with contextlib.ExitStack() as boot_cleanup:
+                try:
+                    self._boot(loaded, state, boot, identity, disk, run_deadline, boot_cleanup)
+                finally:
+                    # Stopping this boot's guest is cleanup: only a second signal cuts it short.
+                    if token is not None:
+                        token.enter_cleanup()
+            if token is not None and boot is not state.boots[-1]:
+                token.leave_cleanup()
+
+    def _boot(
+        self,
+        loaded: LoadedScenario,
+        state: _RunState,
+        boot: _BootState,
+        identity: AccessIdentity,
+        disk: DiskArtifact,
+        run_deadline: float,
+        cleanup: contextlib.ExitStack,
+    ) -> None:
+        """Run one boot: seed, start, SSH, cloud-init, assertions; `cleanup` then stops it.
+
+        Its seed goes into its own directory under `transient/`. From the second boot on, the
+        run's known-hosts file is emptied first: a changed instance ID makes cloud-init create
+        new host keys, which ssh would refuse if the new boot reused an earlier port.
+        """
+        scenario, deps, workspace, plan = loaded.scenario, self._deps, state.workspace, boot.plan
+        state.current = boot
+        prefix = (
+            f"boot {boot.index}/{len(state.boots)} ({plan.name}): " if len(state.boots) > 1 else ""
+        )
+        self._progress("seed", f"{prefix}building the seed media")
+        boot.seed = deps.build_seed(
+            plan,
+            identity.public_key,
+            loaded.source_path.parent,
+            workspace.transient_dir / f"seed-{boot.index:03d}",
+        )
+        if boot.index > 1:
+            identity.known_hosts.write_bytes(b"")
+
+        boot_dir = boot.directory
         console = workspace.open_new(f"{boot_dir}/console.log")
         # Registered before the VM starts, so the console closes only after QEMU has stopped.
         cleanup.callback(self._run_quietly, state, "close the console log", console.close)
-        run_deadline = deps.clock() + scenario.timeout_seconds
-        self._progress("boot", f"starting QEMU ({scenario.timeout_seconds} s limit)")
+        remaining = max(0, round(run_deadline - deps.clock()))
+        self._progress("boot", f"{prefix}starting QEMU ({scenario.network_mode}, {remaining} s left)")
         handle = deps.vm_backend.start(
             VmLaunchSpec(
                 disk=disk,
-                seed_image=seed.path,
+                seed_image=boot.seed.path,
                 resources=scenario.resources,
                 console=console,
                 name=scenario.name,
+                network_mode=scenario.network_mode,
             )
         )
         session: dict[str, GuestSession] = {}
-        stop_guest = functools.partial(self._stop_guest, handle, session, workspace, boot_dir, state)
+        stop_guest = functools.partial(self._stop_guest, handle, session, state, boot)
         cleanup.callback(self._run_quietly, state, "stop the guest", stop_guest)
         workspace.write_text_atomic(
             f"{boot_dir}/qemu-command.json", json.dumps(list(handle.argv), indent=2) + "\n"
@@ -570,7 +653,7 @@ class RunCoordinator:
         self._advance(state, RunState.BOOTING)
 
         guest = deps.connect(identity, handle)
-        self._progress("ssh", f"waiting for SSH on {handle.ssh_host}:{handle.ssh_port}")
+        self._progress("ssh", f"{prefix}waiting for SSH on {handle.ssh_host}:{handle.ssh_port}")
         ssh_deadline = run_deadline
         if self._ssh_seconds is not None:
             ssh_deadline = min(run_deadline, deps.clock() + self._ssh_seconds)
@@ -579,30 +662,30 @@ class RunCoordinator:
         self._advance(state, RunState.SSH_READY)
         capped = _DeadlineSession(guest, run_deadline, deps.clock)
 
-        self._progress("cloud-init", "waiting for cloud-init to finish")
+        self._progress("cloud-init", f"{prefix}waiting for cloud-init to finish")
         observation = wait_terminal(
             capped, deadline=run_deadline, clock=deps.clock, sleep=self._sleep
         )
-        state.cloud_init = observation.status
+        boot.cloud_init = observation.status
         if observation.error is not None:
             raise observation.error
         if observation.status.state == "timeout":
             raise RunTimeoutError(
                 "the run reached its time limit while waiting for cloud-init",
                 phase=ErrorPhase.VM,
-                context={"timeout_seconds": scenario.timeout_seconds},
+                context={"timeout_seconds": scenario.timeout_seconds, "boot": plan.name},
             )
-        self._progress("cloud-init", observation.status.reason)
+        self._progress("cloud-init", f"{prefix}{observation.status.reason}")
         self._advance(state, RunState.CLOUD_INIT_TERMINAL)
 
         self._advance(state, RunState.ASSERTING)
-        self._progress("assertions", f"evaluating {len(plan.assertions)} assertions")
-        state.assertions = run_assertions(plan.assertions, capped, boot=plan.name, clock=deps.clock)
+        self._progress("assertions", f"{prefix}evaluating {len(plan.assertions)} assertions")
+        boot.assertions = run_assertions(plan.assertions, capped, boot=plan.name, clock=deps.clock)
         if deps.clock() > run_deadline:
             raise RunTimeoutError(
                 "the run exceeded its time limit during assertions",
                 phase=ErrorPhase.ASSERTION,
-                context={"timeout_seconds": scenario.timeout_seconds},
+                context={"timeout_seconds": scenario.timeout_seconds, "boot": plan.name},
             )
 
     def _sleep(self, seconds: float) -> None:
@@ -642,9 +725,8 @@ class RunCoordinator:
         self,
         handle: VmHandle,
         session: Mapping[str, GuestSession],
-        workspace: RunWorkspace,
-        boot_dir: str,
         state: _RunState,
+        boot: _BootState,
     ) -> None:
         """Collect the guest logs, ask the guest to power off, then stop QEMU and keep its stderr.
 
@@ -653,11 +735,12 @@ class RunCoordinator:
         After a second termination signal they are skipped too, and a signal arriving while
         QEMU is stopping signals its process group at once. Every problem becomes a warning.
         """
+        workspace, boot_dir = state.workspace, boot.directory
         guest = session.get("ready")
         shutdown_requested = False
         if guest is not None and not self._note_escalation(state):
             self._checkpoint(state, RunState.COLLECTING)
-            self._collect(guest, workspace, boot_dir, state)
+            self._collect(guest, state, boot)
             if not self._note_escalation(state):
                 self._progress("shutdown", "asking the guest to power off")
                 try:
@@ -678,10 +761,10 @@ class RunCoordinator:
         except CloudBootError as e:
             state.warnings.append(f"QEMU did not stop cleanly: {e.message}")
             return
-        state.stop_reason = stopped.reason
+        boot.stop_reason = stopped.reason
         if signalled and stopped.reason == StopReason.EXITED:
             # QEMU exited because the watcher signalled it, not because the guest powered off.
-            state.stop_reason = StopReason.KILLED if "kill" in signalled else StopReason.TERMINATED
+            boot.stop_reason = StopReason.KILLED if "kill" in signalled else StopReason.TERMINATED
         for failure in stopped.result.sink_failures:
             state.warnings.append(f"console log {failure.stream} write failed: {failure.error}")
         try:
@@ -731,9 +814,7 @@ class RunCoordinator:
             done.set()
             thread.join(timeout=1.0)
 
-    def _collect(
-        self, guest: GuestSession, workspace: RunWorkspace, boot_dir: str, state: _RunState
-    ) -> None:
+    def _collect(self, guest: GuestSession, state: _RunState, boot: _BootState) -> None:
         """Collect cloud-init's logs, diagnostics, and timings while the guest is still up.
 
         Nothing here fails the run: a log that cannot be copied becomes a warning, and every
@@ -742,14 +823,14 @@ class RunCoordinator:
         self._progress("collect", "collecting cloud-init logs and diagnostics")
         collected = collect(
             guest,
-            workspace,
-            boot_dir,
-            status=state.cloud_init,
+            state.workspace,
+            boot.directory,
+            status=boot.cloud_init,
             include_archive=self._log_archive,
             timeout=COLLECTION_TIMEOUT_SECONDS,
         )
-        state.diagnostics = collected.entries
-        state.timings = collected.timings
+        boot.diagnostics = collected.entries
+        boot.timings = collected.timings
         state.warnings.extend(collected.warnings)
 
     def _finish(self, state: _RunState, failure: CloudBootError | None) -> RunResult:
@@ -805,7 +886,6 @@ class RunCoordinator:
         The artifact list comes from the filesystem now, so it never names a removed file.
         """
         loaded, workspace = state.loaded, state.workspace
-        plan = loaded.boots[0]
         finished = state.lifecycle.is_terminal
         outcome: Outcome | None = None
         exit_code: int | None = None
@@ -821,19 +901,21 @@ class RunCoordinator:
             duration_seconds=max(0.0, self._deps.clock() - state.started),
             outcome=outcome,
             exit_code=exit_code,
+            network_mode=loaded.scenario.network_mode,
             boots=[
                 BootResult(
-                    name=plan.name,
-                    index=1,
-                    instance_id=plan.seed.instance_id,
-                    seed_digests=seed_digests(state.seed) if state.seed is not None else {},
-                    cloud_init=state.cloud_init,
-                    timings=state.timings,
-                    diagnostics=state.diagnostics,
-                    fault=fault_record(state.seed) if state.seed is not None else None,
-                    stop_reason=state.stop_reason,
-                    assertions=state.assertions,
+                    name=boot.plan.name,
+                    index=boot.index,
+                    instance_id=boot.plan.seed.instance_id,
+                    seed_digests=seed_digests(boot.seed) if boot.seed is not None else {},
+                    cloud_init=boot.cloud_init,
+                    timings=boot.timings,
+                    diagnostics=boot.diagnostics,
+                    fault=fault_record(boot.seed) if boot.seed is not None else None,
+                    stop_reason=boot.stop_reason,
+                    assertions=boot.assertions,
                 )
+                for boot in state.boots
             ],
             artifacts=[
                 ArtifactReference(path=path, retention=retention)

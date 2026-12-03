@@ -11,13 +11,21 @@ when its fields contradict each other, and `write_report` saves it atomically as
 The coordinator rewrites the report at every lifecycle transition, so an interrupted run still
 leaves a valid report naming the last state it reached. Until the state is terminal, the
 outcome, exit code, finish time, and failure are `null`.
+
+At the end of a run, `render_summary` turns the final report into `summary.md`, a short
+Markdown page to read first or attach to an issue. It reads nothing but the report, so
+`read_report` followed by `render_summary` regenerates the same page from a saved run.
 """
 
 # ----------------------------------------------------------------------------------------------------
 from __future__ import annotations
 
+import json
 import math
+import platform
+from collections import Counter
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -32,11 +40,12 @@ from pydantic import (
     model_validator,
 )
 
+from . import __version__
 from .artifacts import Retention, RunWorkspace
 from .assertions import AssertionResult, all_required_passed
 from .errors import CloudBootError, ErrorPhase, ExitCode
 from .image_store import VerifiedImage
-from .models import NetworkMode
+from .models import ConfigSource, NetworkMode
 from .scenario import LoadedScenario
 from .seed import SeedArtifact
 from .vm import StopReason
@@ -44,15 +53,19 @@ from .vm import StopReason
 # ----------------------------------------------------------------------------------------------------
 __all__ = [
     "REPORT_FILENAME",
+    "SUMMARY_FILENAME",
     "ArtifactReference",
     "BootResult",
     "CloudInitState",
     "CloudInitStatus",
+    "ConfigurationValue",
     "DiagnosticEntry",
     "FailureRecord",
     "FaultRecord",
+    "HostSummary",
     "ImageIdentity",
     "Outcome",
+    "ProducerRecord",
     "RetentionRecord",
     "RunReportV1",
     "RunState",
@@ -61,15 +74,27 @@ __all__ = [
     "TimingMetric",
     "decide_outcome",
     "fault_record",
+    "host_summary",
     "image_identity",
+    "producer_record",
+    "read_report",
+    "render_summary",
     "scenario_identity",
     "seed_digests",
     "terminal_state",
     "write_report",
+    "write_summary",
 ]
 
 # ----------------------------------------------------------------------------------------------------
 REPORT_FILENAME = "report.json"
+SUMMARY_FILENAME = "summary.md"
+
+# How many of each boot's slowest cloud-init modules the summary lists; the report has them all.
+SUMMARY_SLOWEST_MODULES = 5
+
+# The longest JSON value or reason a summary table cell shows before it is cut.
+_SUMMARY_CELL_CHARS = 160
 
 # passed: every required assertion passed; failed: one was failed or blocked (exit 7);
 # error: a CloudBootError ended the run with its own exit code.
@@ -188,6 +213,8 @@ class ImageIdentity(_ReportModel):
         checksum_verified: Whether the image matched the release's SHA256SUMS.
         signature_authenticated: Whether `gpgv` accepted the signature on SHA256SUMS against
             the trusted keyring; always true for images from `ImageStore`.
+        signer_fingerprint: Primary-key fingerprint of the key that signed SHA256SUMS, or
+            `None` if it is not known.
     """
 
     digest: str
@@ -195,6 +222,63 @@ class ImageIdentity(_ReportModel):
     source_url: str
     checksum_verified: bool
     signature_authenticated: bool
+    signer_fingerprint: str | None = None
+
+
+# ----------------------------------------------------------------------------------------------------
+class ProducerRecord(_ReportModel):
+    """The tool that wrote the report, so a report found later can be tied to the code behind it.
+
+    Attributes:
+        name: Always `cloud-boot`.
+        version: The cloud-boot version, such as `0.1.0`.
+    """
+
+    name: Literal["cloud-boot"] = "cloud-boot"
+    version: str
+
+
+# ----------------------------------------------------------------------------------------------------
+def producer_record() -> ProducerRecord:
+    """Describe this cloud-boot as the producer of a report."""
+    return ProducerRecord(version=__version__)
+
+
+# ----------------------------------------------------------------------------------------------------
+class HostSummary(_ReportModel):
+    """The host the run executed on, as Python reports it without running any command.
+
+    Attributes:
+        system: The operating system, such as `Linux`.
+        kernel_release: The kernel release, such as `6.8.0-49-generic`.
+        architecture: The machine architecture, such as `x86_64`.
+        os_release: The distribution's `PRETTY_NAME`, such as `Ubuntu 24.04.1 LTS`, or `None`
+            when no os-release file can be read.
+        python_version: The Python that ran cloud-boot, such as `3.12.3`.
+    """
+
+    system: str
+    kernel_release: str
+    architecture: str
+    os_release: str | None
+    python_version: str
+
+
+# ----------------------------------------------------------------------------------------------------
+def host_summary() -> HostSummary:
+    """Describe the current host; a missing os-release file leaves `os_release` unknown."""
+    uname = platform.uname()
+    try:
+        os_release = platform.freedesktop_os_release().get("PRETTY_NAME")
+    except OSError:
+        os_release = None
+    return HostSummary(
+        system=uname.system,
+        kernel_release=uname.release,
+        architecture=uname.machine,
+        os_release=os_release,
+        python_version=platform.python_version(),
+    )
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -283,6 +367,30 @@ class DiagnosticEntry(_ReportModel):
     path: str | None = None
     reason: str | None = None
     retention: Literal["durable", "sensitive"] = "durable"
+
+    @field_validator("path")
+    @classmethod
+    def require_relative_path(cls, path: str | None) -> str | None:
+        """Keep the evidence path portable: run-relative, never absolute or traversing."""
+        return None if path is None else _run_relative(path)
+
+    @model_validator(mode="after")
+    def require_path_or_reason(self) -> DiagnosticEntry:
+        """A collected entry names its file; any other names why it is missing."""
+        if self.status == "collected" and self.path is None:
+            raise ValueError("a collected diagnostic needs its path")
+        if self.status != "collected" and not self.reason:
+            raise ValueError(f"an {self.status} diagnostic needs a reason")
+        return self
+
+
+# ----------------------------------------------------------------------------------------------------
+def _run_relative(path: str) -> str:
+    """Return `path` if it is run-relative; reject an empty, absolute, or traversing path."""
+    pure = PurePosixPath(path)
+    if not pure.parts or pure.is_absolute() or ".." in pure.parts:
+        raise ValueError(f"artifact paths must be run-relative: {path!r}")
+    return path
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -397,10 +505,7 @@ class ArtifactReference(_ReportModel):
     @classmethod
     def require_relative_path(cls, path: str) -> str:
         """Keep artifact references portable: run-relative, never absolute or traversing."""
-        pure = PurePosixPath(path)
-        if not pure.parts or pure.is_absolute() or ".." in pure.parts:
-            raise ValueError(f"artifact paths must be run-relative: {path!r}")
-        return path
+        return _run_relative(path)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -419,6 +524,25 @@ class RetentionRecord(_ReportModel):
     cleanup: bool = False
     removed: list[str] = []
 
+    @field_validator("removed")
+    @classmethod
+    def require_relative_paths(cls, removed: list[str]) -> list[str]:
+        """Keep the removed paths run-relative, like every other path in the report."""
+        return [_run_relative(path) for path in removed]
+
+
+# ----------------------------------------------------------------------------------------------------
+class ConfigurationValue(_ReportModel):
+    """One effective setting of the run and the source it came from.
+
+    Attributes:
+        value: The value, without credentials.
+        source: The source that set it: `default`, `user`, `project`, `scenario`, or `cli`.
+    """
+
+    value: JsonValue
+    source: ConfigSource
+
 
 # ----------------------------------------------------------------------------------------------------
 class RunReportV1(_ReportModel):
@@ -428,23 +552,29 @@ class RunReportV1(_ReportModel):
     Until `state` is terminal, `finished_at`, `outcome`, `exit_code`, and `failure` are `None`;
     once it is, the state, outcome, exit code, failure, and assertion results must agree.
 
+    Values that could not be observed stay explicit: they are written as `null`, or as a
+    status with a reason, never left out or replaced by a plausible default.
+
     Attributes:
         report_version: The report format version, always 1.
+        producer: The cloud-boot version that wrote the report.
         run_id: The run ID, which is also the run directory's name.
         state: The last lifecycle state the run reached.
         scenario: Which scenario ran.
+        host: The host the run executed on.
         image: The base image, or `None` if the run has not resolved one.
-        started_at: Wall-clock start time.
-        finished_at: Wall-clock end time, or `None` while the run is unfinished. The two are not
-            checked against each other: the wall clock may be adjusted during a run, which must
-            not make the report unwritable.
+        started_at: Wall-clock start time, in UTC.
+        finished_at: Wall-clock end time in UTC, or `None` while the run is unfinished. The two
+            are not checked against each other: the wall clock may be adjusted during a run,
+            which must not make the report unwritable.
         duration_seconds: Elapsed time so far, measured on a monotonic clock.
         outcome: `passed`, `failed`, or `error`; `None` while the run is unfinished.
         exit_code: The exit code the run ends with; `None` while the run is unfinished.
         network_mode: The guest network mode every boot used, `nat` or `restricted`.
         boots: One result per boot plan, in order.
         artifacts: Every file in the run directory when the report was written, except the
-            report itself, sorted by path. Files the retention policy removed are not listed.
+            report itself and `summary.md`, sorted by path. Files the retention policy removed
+            are not listed.
         configuration: Every effective setting with the source it came from (`default`,
             `user`, `project`, `scenario`, or `cli`), without credentials; `None` when the run
             was started without a resolved configuration.
@@ -454,9 +584,11 @@ class RunReportV1(_ReportModel):
     """
 
     report_version: Literal[1] = 1
+    producer: ProducerRecord
     run_id: str
     state: RunState
     scenario: ScenarioIdentity
+    host: HostSummary
     image: ImageIdentity | None
     started_at: AwareDatetime
     finished_at: AwareDatetime | None
@@ -466,10 +598,16 @@ class RunReportV1(_ReportModel):
     network_mode: NetworkMode | None = None
     boots: list[BootResult]
     artifacts: list[ArtifactReference]
-    configuration: dict[str, JsonValue] | None = None
+    configuration: dict[str, ConfigurationValue] | None = None
     retention: RetentionRecord = RetentionRecord()
     warnings: list[str]
     failure: FailureRecord | None
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def normalize_to_utc(cls, value: datetime | None) -> datetime | None:
+        """Keep wall times in UTC, so they are written as RFC 3339 with a `Z` suffix."""
+        return None if value is None else value.astimezone(UTC)
 
     @field_validator("duration_seconds")
     @classmethod
@@ -540,6 +678,27 @@ def write_report(workspace: RunWorkspace, report: RunReportV1) -> Path:
 
 
 # ----------------------------------------------------------------------------------------------------
+def read_report(path: Path) -> RunReportV1:
+    """Load a saved `report.json`, validated exactly as it was when it was written.
+
+    Raises:
+        OSError: If the file cannot be read.
+        pydantic.ValidationError: If it is not a valid version-1 report.
+    """
+    return RunReportV1.model_validate_json(path.read_bytes())
+
+
+# ----------------------------------------------------------------------------------------------------
+def write_summary(workspace: RunWorkspace, report: RunReportV1) -> Path:
+    """Write `summary.md`, rendered from `report`, redacted and atomically.
+
+    Raises:
+        ArtifactError: If the summary cannot be persisted.
+    """
+    return workspace.write_text_atomic(SUMMARY_FILENAME, render_summary(report))
+
+
+# ----------------------------------------------------------------------------------------------------
 def scenario_identity(loaded: LoadedScenario) -> ScenarioIdentity:
     """Identify the scenario by name, path, and the SHA-256 of the bytes that were validated."""
     return ScenarioIdentity(
@@ -558,6 +717,7 @@ def image_identity(image: VerifiedImage) -> ImageIdentity:
         source_url=image.source_url,
         checksum_verified=image.checksum_verified,
         signature_authenticated=image.signature_authenticated,
+        signer_fingerprint=image.signer_fingerprint,
     )
 
 
@@ -580,3 +740,337 @@ def fault_record(seed: SeedArtifact) -> FaultRecord | None:
         before_sha256=fault.before_sha256,
         after_sha256=fault.after_sha256,
     )
+
+
+# ----------------------------------------------------------------------------------------------------
+def render_summary(report: RunReportV1) -> str:
+    """Render `summary.md` from the report alone, so a saved report regenerates the same page.
+
+    The page opens with the outcome, then why the run failed, the failed and blocked
+    assertions, each boot, the diagnostics that are missing, the cloud-init timings, any
+    warnings, and what identifies the run for reproduction. Sections with nothing to say are
+    left out, except that missing diagnostics and timings are stated. The text depends on
+    nothing but `report`: no clock, locale, or file system.
+    """
+    lines = [f"# {report.scenario.name}: {_headline(report)}", "", *_overview(report)]
+    for section in (
+        _failure_section(report.failure),
+        _failed_assertions_section(report.boots),
+        _boots_section(report.boots),
+        _diagnostics_section(report.boots),
+        _timings_section(report.boots),
+        _warnings_section(report.warnings),
+        _reproduction_section(report),
+    ):
+        if section:
+            lines += ["", *section]
+    return "\n".join(lines) + "\n"
+
+
+# ----------------------------------------------------------------------------------------------------
+def _headline(report: RunReportV1) -> str:
+    """Say how the run ended: its outcome, the state an error left it in, or unfinished."""
+    if report.outcome is None:
+        return "unfinished"
+    if report.state is RunState.SKIPPED:
+        return "skipped"
+    if report.outcome == "error":
+        return f"error ({report.state.value.replace('_', ' ')})"
+    return report.outcome
+
+
+# ----------------------------------------------------------------------------------------------------
+def _overview(report: RunReportV1) -> list[str]:
+    """Return the opening bullets: outcome, run, assertion counts, and evidence."""
+    if report.outcome is None:
+        outcome = f"not decided yet; the run last reached `{report.state.value}`"
+    else:
+        outcome = f"{report.outcome}, exit code {report.exit_code}, state `{report.state.value}`"
+    started = report.started_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    results = [result for boot in report.boots for result in boot.assertions]
+    sensitive = sum(1 for artifact in report.artifacts if artifact.retention == "sensitive")
+    files = _plural(len(report.artifacts), "file")
+    evidence = f"{files} listed in `{REPORT_FILENAME}`, {sensitive} sensitive"
+    if report.retention.removed:
+        removed = _plural(len(report.retention.removed), "sensitive file")
+        evidence += f"; {removed} removed at the end"
+    return [
+        f"- **Outcome:** {outcome}",
+        f"- **Run:** `{report.run_id}`, started {started}, took {report.duration_seconds:.1f} s",
+        f"- **Assertions:** {_tally(results)}",
+        f"- **Evidence:** {evidence}",
+    ]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _tally(results: Sequence[AssertionResult]) -> str:
+    """Count results by status, such as `2 passed, 1 failed of 3`, or say none were declared."""
+    if not results:
+        return "none declared"
+    counts = Counter(result.status for result in results)
+    parts = [
+        f"{counts[status]} {status}" for status in ("passed", "failed", "blocked") if counts[status]
+    ]
+    return f"{', '.join(parts)} of {len(results)}"
+
+
+# ----------------------------------------------------------------------------------------------------
+def _plural(count: int, noun: str) -> str:
+    """Return `count` and `noun`, adding an `s` unless the count is one."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+# ----------------------------------------------------------------------------------------------------
+def _failure_section(failure: FailureRecord | None) -> list[str]:
+    """Describe the error that ended the run, what to do next, and its context."""
+    if failure is None:
+        return []
+    lines = [
+        "## Failure",
+        "",
+        (
+            f"`{failure.code}` during {failure.phase.value}, exit code {failure.exit_code}: "
+            f"{failure.message}"
+        ),
+    ]
+    if failure.remediation:
+        lines += ["", f"**Next step:** {failure.remediation}"]
+    if failure.context:
+        lines.append("")
+        lines += [
+            f"- `{key}`: {_code(_clip(_json(failure.context[key])))}"
+            for key in sorted(failure.context)
+        ]
+    return lines
+
+
+# ----------------------------------------------------------------------------------------------------
+def _failed_assertions_section(boots: Sequence[BootResult]) -> list[str]:
+    """Tabulate every failed or blocked assertion with what was expected and observed."""
+    rows = [
+        _row(
+            f"`{result.boot}`",
+            f"`{result.id}` ({result.type})",
+            result.status if result.required else f"{result.status} (optional)",
+            _code(_clip(_json(result.expected))),
+            _code(_clip(_json(result.observed))),
+            _clip(result.reason),
+        )
+        for boot in boots
+        for result in boot.assertions
+        if result.status != "passed"
+    ]
+    if not rows:
+        return []
+    return [
+        "## Failed assertions",
+        "",
+        "| Boot | Assertion | Status | Expected | Observed | Reason |",
+        "| --- | --- | --- | --- | --- | --- |",
+        *rows,
+    ]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _boots_section(boots: Sequence[BootResult]) -> list[str]:
+    """Tabulate each boot's instance ID, cloud-init result, assertions, and QEMU stop, then faults."""
+    if not boots:
+        return []
+    lines = [
+        "## Boots",
+        "",
+        "| # | Boot | Instance ID | cloud-init | Assertions | QEMU stop |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    faults: list[str] = []
+    for boot in boots:
+        passed = sum(1 for result in boot.assertions if result.status == "passed")
+        lines.append(
+            _row(
+                str(boot.index),
+                f"`{boot.name}`",
+                _code(boot.instance_id) if boot.instance_id is not None else "not set",
+                _cloud_init(boot.cloud_init),
+                f"{passed}/{len(boot.assertions)} passed",
+                boot.stop_reason.value if boot.stop_reason is not None else "not recorded",
+            )
+        )
+        if boot.fault is not None:
+            parameters = "".join(
+                f", {name} {value}" for name, value in sorted(boot.fault.parameters.items())
+            )
+            faults.append(
+                f"- `{boot.name}` booted with fault `{boot.fault.type}` on "
+                f"`{boot.fault.target}`{parameters}"
+            )
+    return [*lines, "", *faults] if faults else lines
+
+
+# ----------------------------------------------------------------------------------------------------
+def _cloud_init(status: CloudInitStatus | None) -> str:
+    """Summarize cloud-init's end state, its error counts, and why, unless it is plain `done`."""
+    if status is None:
+        return "not observed"
+    text: str = status.state
+    if status.errors:
+        text += f", {_plural(status.errors, 'error')}"
+    if status.recoverable_errors:
+        text += f", {_plural(status.recoverable_errors, 'recoverable error')}"
+    if status.state != "done":
+        text += f": {_clip(status.reason, 80)}"
+    return text
+
+
+# ----------------------------------------------------------------------------------------------------
+def _diagnostics_section(boots: Sequence[BootResult]) -> list[str]:
+    """Count each boot's collected diagnostics and name every missing one with its reason."""
+    if not boots:
+        return []
+    lines = ["## Diagnostics", ""]
+    for boot in boots:
+        if not boot.diagnostics:
+            lines.append(f"- `{boot.name}`: none collected")
+            continue
+        collected = sum(1 for entry in boot.diagnostics if entry.status == "collected")
+        lines.append(f"- `{boot.name}`: {collected} of {len(boot.diagnostics)} collected")
+        lines += [
+            f"  - `{entry.name}` {entry.status}: {entry.reason}"
+            for entry in boot.diagnostics
+            if entry.status != "collected"
+        ]
+    return lines
+
+
+# ----------------------------------------------------------------------------------------------------
+def _timings_section(boots: Sequence[BootResult]) -> list[str]:
+    """Tabulate each boot's cloud-init total, stages, and slowest modules, or say none exist."""
+    if not boots:
+        return []
+    rows: list[str] = []
+    for boot in boots:
+        stages = sorted(
+            (metric for metric in boot.timings if metric.kind in ("total", "stage")),
+            key=lambda metric: metric.kind != "total",
+        )
+        modules = sorted(
+            (metric for metric in boot.timings if metric.kind == "module"),
+            key=lambda metric: (-metric.seconds, metric.name),
+        )[:SUMMARY_SLOWEST_MODULES]
+        rows += [
+            _row(
+                f"`{boot.name}`",
+                f"`{metric.name}`",
+                metric.kind,
+                f"{metric.seconds:.3f}",
+                metric.result or "",
+            )
+            for metric in (*stages, *modules)
+        ]
+    if not rows:
+        return ["## cloud-init timings", "", "No timings were recorded."]
+    return [
+        "## cloud-init timings",
+        "",
+        (
+            f"The total, every stage, and the {SUMMARY_SLOWEST_MODULES} slowest modules of each "
+            f"boot; `{REPORT_FILENAME}` has every metric."
+        ),
+        "",
+        "| Boot | Step | Kind | Seconds | Result |",
+        "| --- | --- | --- | ---: | --- |",
+        *rows,
+    ]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _warnings_section(warnings: Sequence[str]) -> list[str]:
+    """List the problems that did not change the outcome."""
+    if not warnings:
+        return []
+    return ["## Warnings", "", *(f"- {warning}" for warning in warnings)]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _reproduction_section(report: RunReportV1) -> list[str]:
+    """Name everything needed to rerun the same experiment: inputs, tool, host, and settings."""
+    scenario, host = report.scenario, report.host
+    network = f"`{report.network_mode}`" if report.network_mode is not None else "not recorded"
+    distribution = host.os_release if host.os_release is not None else "distribution unknown"
+    return [
+        "## Reproduce",
+        "",
+        (
+            f"- **Scenario:** `{scenario.name}` from {_code(scenario.source_path)}, "
+            f"SHA-256 `{scenario.source_sha256}`"
+        ),
+        f"- **Image:** {_image(report.image)}",
+        f"- **Network mode:** {network}",
+        f"- **Producer:** {report.producer.name} {report.producer.version}",
+        (
+            f"- **Host:** {host.system} {host.kernel_release} ({host.architecture}), "
+            f"{distribution}, Python {host.python_version}"
+        ),
+        *_configuration(report.configuration),
+    ]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _image(image: ImageIdentity | None) -> str:
+    """Identify the base image and how it was verified, or say it was never resolved."""
+    if image is None:
+        return "not resolved"
+    checksum = "checksum verified" if image.checksum_verified else "checksum not verified"
+    if not image.signature_authenticated:
+        signature = "signature not authenticated"
+    elif image.signer_fingerprint is not None:
+        signature = f"signature authenticated by `{image.signer_fingerprint}`"
+    else:
+        signature = "signature authenticated"
+    return (
+        f"SHA-256 `{image.digest}`, {image.size_bytes} bytes, from {_code(image.source_url)}; "
+        f"{checksum}, {signature}"
+    )
+
+
+# ----------------------------------------------------------------------------------------------------
+def _configuration(configuration: dict[str, ConfigurationValue] | None) -> list[str]:
+    """List the settings that did not come from the built-in defaults, with their sources."""
+    if configuration is None:
+        return ["- **Configuration:** not recorded"]
+    chosen = [
+        f"  - `{name}` = {_code(_json(configuration[name].value))} from "
+        f"{configuration[name].source.value}"
+        for name in sorted(configuration)
+        if configuration[name].source is not ConfigSource.DEFAULT
+    ]
+    if not chosen:
+        return ["- **Configuration:** built-in defaults"]
+    return ["- **Configuration:** built-in defaults, except", *chosen]
+
+
+# ----------------------------------------------------------------------------------------------------
+def _json(value: JsonValue) -> str:
+    """Encode `value` as compact JSON with sorted keys, so the same value always reads the same."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(", ", ": "))
+
+
+# ----------------------------------------------------------------------------------------------------
+def _clip(text: str, limit: int = _SUMMARY_CELL_CHARS) -> str:
+    """Return `text` on one line, cut to `limit` characters with an ellipsis if longer."""
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+# ----------------------------------------------------------------------------------------------------
+def _code(text: str) -> str:
+    """Format `text` as inline code, with a longer fence when it contains a backtick."""
+    if "`" not in text:
+        return f"`{text}`"
+    return f"`` {text} ``"
+
+
+# ----------------------------------------------------------------------------------------------------
+def _row(*cells: str) -> str:
+    """Return one Markdown table row; a pipe in a cell is escaped and a newline becomes a space."""
+    escaped = (" ".join(cell.split("\n")).replace("|", "\\|") for cell in cells)
+    return "| " + " | ".join(escaped) + " |"

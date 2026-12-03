@@ -26,6 +26,8 @@ from cloud_boot.image_store import ImageStoreError
 from cloud_boot.process import ProcessTimeoutError
 from cloud_boot.report import (
     FailureRecord,
+    HostSummary,
+    ProducerRecord,
     RunReportV1,
     RunState,
     ScenarioIdentity,
@@ -77,7 +79,15 @@ def assert_lists_only_existing_files(harness: Harness, report: RunReportV1) -> N
 
 def unfinished(**overrides: Any) -> RunReportV1:
     fields: dict[str, Any] = {
+        "producer": ProducerRecord(version="0.1.0"),
         "run_id": "20261108T020000Z-a1b2c3d4",
+        "host": HostSummary(
+            system="Linux",
+            kernel_release="6.8.0",
+            architecture="x86_64",
+            os_release=None,
+            python_version="3.12.3",
+        ),
         "state": RunState.BOOTING,
         "scenario": ScenarioIdentity(name="s", source_path="/s.yaml", source_sha256="0" * 64),
         "image": None,

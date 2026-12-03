@@ -47,6 +47,7 @@ from .report import (
     ArtifactReference,
     BootResult,
     CloudInitStatus,
+    ConfigurationValue,
     DiagnosticEntry,
     FailureRecord,
     Outcome,
@@ -56,11 +57,14 @@ from .report import (
     TimingMetric,
     decide_outcome,
     fault_record,
+    host_summary,
     image_identity,
+    producer_record,
     scenario_identity,
     seed_digests,
     terminal_state,
     write_report,
+    write_summary,
 )
 from .scenario import LoadedScenario
 from .seed import SeedArtifact, build_seed
@@ -438,6 +442,12 @@ class RunCoordinator:
         self._cancellation = cancellation
         self._ssh_seconds = ssh_seconds
         self._configuration = dict(configuration) if configuration is not None else None
+        # Checked once here, so a malformed configuration fails before the run starts.
+        self._report_configuration = (
+            {name: ConfigurationValue.model_validate(entry) for name, entry in configuration.items()}
+            if configuration is not None
+            else None
+        )
 
     def run(self, loaded: LoadedScenario) -> RunResult:
         """Run every boot of the scenario and return the exit code and evidence location.
@@ -837,7 +847,9 @@ class RunCoordinator:
         """Record the terminal state, then write the final report; runs after every cleanup.
 
         The final event carries the outcome and any failure record. The report then lists the
-        files actually left, after the retention policy ran. If the report model refuses the
+        files actually left, after the retention policy ran. `summary.md` is rendered from that
+        report and written first; if it cannot be written, the report records a warning and the
+        exit code is unchanged. If the report model refuses the
         fields, the coordinator has a bug: the `ValidationError` propagates and the CLI exits
         10 with the last checkpoint still on disk.
         """
@@ -863,6 +875,12 @@ class RunCoordinator:
             state.warnings.append(f"could not record the final event: {e.message}")
         report = self._build_report(state, failure=failure)
         self._progress("report", "writing the report")
+        try:
+            write_summary(workspace, report)
+        except ArtifactError as e:
+            # The summary is a view of the report; losing it is a warning the report keeps.
+            warning = f"could not write the summary: {e.message}"
+            report = report.model_copy(update={"warnings": [*report.warnings, warning]})
         try:
             report_path = write_report(workspace, report)
         except ArtifactError as e:
@@ -892,9 +910,11 @@ class RunCoordinator:
         if finished:
             outcome, exit_code = decide_outcome(failure=failure, assertions=state.assertions)
         return RunReportV1(
+            producer=producer_record(),
             run_id=workspace.run_id,
             state=state.lifecycle,
             scenario=scenario_identity(loaded),
+            host=host_summary(),
             image=image_identity(state.image) if state.image is not None else None,
             started_at=state.started_at,
             finished_at=self._deps.wall_clock() if finished else None,
@@ -921,7 +941,7 @@ class RunCoordinator:
                 ArtifactReference(path=path, retention=retention)
                 for path, retention in workspace.artifact_references(exclude={REPORT_FILENAME})
             ],
-            configuration=self._configuration,
+            configuration=self._report_configuration,
             retention=RetentionRecord(
                 retain_sensitive_artifacts=self._retention.retain_sensitive,
                 cleanup=self._retention.cleanup_on_success,

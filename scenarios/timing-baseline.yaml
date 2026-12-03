@@ -1,0 +1,22 @@
+scenario_version: 1
+name: timing-baseline
+description: >-
+  Measure how long cloud-init takes to finish a first boot of the Ubuntu 24.04 (Noble) cloud
+  image when it has nothing to do. The seed carries an empty but valid cloud-config, so the
+  stage and module timings in the report reflect cloud-init and the image alone, with no
+  package mirrors, downloads, or workload setup to blur them. The guest runs isolated from the
+  host and every outside network for the same reason. The only check is that cloud-init
+  finished in the done state; the scenario sets no time thresholds, because its timings are
+  meant to be compared across repeated runs and images rather than judged on their own.
+network_mode: restricted
+seed:
+  instance_id: cloud-boot-timing-baseline-001
+  local_hostname: timing-baseline
+  user_data:
+    inline: |
+      #cloud-config
+      {}
+assertions:
+  - id: cloud-init-done
+    type: cloud-init-status
+    expected: done

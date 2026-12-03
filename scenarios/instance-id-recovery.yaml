@@ -1,0 +1,114 @@
+scenario_version: 1
+name: instance-id-recovery
+description: >-
+  Break an Ubuntu 24.04 (Noble) guest's user-data, then fix it on later boots of the same disk,
+  and prove which fix cloud-init honours. The first boot gets unparsable user-data: cloud-init
+  ends degraded and applies nothing, yet still records the instance as initialized, including
+  the per-instance step that runs user scripts. The second boot fixes the user-data but keeps
+  the instance ID, so cloud-init treats it as the same instance and recovers only partly: the
+  write_files entry and the per-boot bootcmd now take effect, but the runcmd script is saved
+  and never run, because its runner already counted as done. The third boot carries the same
+  fix with a new instance ID: cloud-init initializes a new instance, runs everything once, and
+  keeps the old instance's cached state and earlier files on disk. Changing the instance ID is
+  therefore the documented way to recover fully from bad user-data.
+network_mode: restricted
+timeout_seconds: 900
+boots:
+  - name: broken-user-data
+    seed:
+      instance_id: cloud-boot-recovery-001
+      user_data:
+        inline: &fixed-user-data |
+          #cloud-config
+          bootcmd:
+            - echo boot >> /var/tmp/every-boot.log
+          runcmd:
+            - echo run >> /var/tmp/runcmd.log
+          write_files:
+            - path: /var/tmp/config-version
+              content: fixed
+    fault:
+      type: malformed-cloud-config
+      target: user-data
+    assertions:
+      - id: cloud-init-degraded
+        type: command
+        script: cloud-init status --format json
+        exit_code: 2
+        stdout_contains: '"extended_status": "degraded done"'
+      - id: nothing-applied
+        type: command
+        script: |
+          for file in /var/tmp/every-boot.log /var/tmp/runcmd.log /var/tmp/config-version; do
+            if test -e "$file"; then echo "unexpected: $file"; exit 1; fi
+          done
+          echo "no user-data effects"
+      - id: user-scripts-step-done
+        type: command
+        script: sudo -n test -e /var/lib/cloud/instance/sem/config_scripts_user
+  - name: fixed-same-instance
+    seed:
+      instance_id: cloud-boot-recovery-001
+      user_data:
+        inline: *fixed-user-data
+    assertions:
+      - id: cloud-init-done
+        type: cloud-init-status
+      - id: seen-as-same-instance
+        type: command
+        script: >-
+          sudo -n grep -F "instance id: cloud-boot-recovery-001. new=False"
+          /var/log/cloud-init.log
+      - id: write-files-recovered
+        type: file
+        path: /var/tmp/config-version
+        content_contains: fixed
+      - id: bootcmd-recovered
+        type: command
+        script: |
+          lines=$(wc -l < /var/tmp/every-boot.log) || exit 1
+          echo "every-boot lines: $lines"
+          test "$lines" -eq 1
+      - id: runcmd-saved
+        type: command
+        script: sudo -n grep -q runcmd.log /var/lib/cloud/instance/scripts/runcmd
+      - id: runcmd-not-run
+        type: file
+        path: /var/tmp/runcmd.log
+        exists: false
+  - name: fixed-new-instance
+    seed:
+      instance_id: cloud-boot-recovery-002
+      user_data:
+        inline: *fixed-user-data
+    assertions:
+      - id: cloud-init-done
+        type: cloud-init-status
+      - id: new-instance-recorded
+        type: file
+        path: /var/lib/cloud/data/instance-id
+        content_contains: cloud-boot-recovery-002
+      - id: seen-as-new-instance
+        type: command
+        script: >-
+          sudo -n grep -F "instance id: cloud-boot-recovery-002. new=True"
+          /var/log/cloud-init.log
+      - id: old-instance-cache-kept
+        type: directory
+        path: /var/lib/cloud/instances/cloud-boot-recovery-001
+      - id: runcmd-ran
+        type: command
+        script: |
+          lines=$(wc -l < /var/tmp/runcmd.log) || exit 1
+          echo "runcmd lines: $lines"
+          test "$lines" -eq 1
+      - id: bootcmd-continued
+        type: command
+        script: |
+          lines=$(wc -l < /var/tmp/every-boot.log) || exit 1
+          echo "every-boot lines: $lines"
+          test "$lines" -eq 2
+      - id: write-files-kept
+        type: file
+        path: /var/tmp/config-version
+        content_contains: fixed

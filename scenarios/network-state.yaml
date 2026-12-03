@@ -1,0 +1,69 @@
+scenario_version: 1
+name: network-state
+description: >-
+  Give an Ubuntu 24.04 (Noble) guest its network configuration through the NoCloud
+  network-config file and prove that cloud-init applied it. The configuration keeps DHCP on the
+  first Ethernet interface and adds a static address and a static route next to it; user-data
+  asks cloud-init to manage /etc/hosts. The guest runs isolated from the host and every outside
+  network, so the result depends only on cloud-init and the image; in this mode QEMU's DHCP
+  offers no gateway, so the guest has no default route. The checks are that cloud-init
+  finished in the done state; that the interface is up with both its DHCP address and the
+  static one; that the DHCP subnet route and the static route exist; that netplan holds the
+  rendered configuration; that the hostname resolves locally through /etc/hosts; and that an
+  outside name does not resolve at all.
+network_mode: restricted
+seed:
+  instance_id: cloud-boot-network-state-001
+  local_hostname: network-state
+  user_data:
+    inline: |
+      #cloud-config
+      manage_etc_hosts: true
+  network_config:
+    inline: |
+      version: 2
+      ethernets:
+        primary:
+          match:
+            name: "en*"
+          dhcp4: true
+          addresses:
+            - 192.168.77.10/24
+          routes:
+            - to: 198.51.100.0/24
+              via: 192.168.77.1
+assertions:
+  - id: cloud-init-done
+    type: cloud-init-status
+    expected: done
+  - id: dhcp-address
+    type: network-interface
+    interface: enp0s1
+    state: up
+    address: 10.0.2.15/24
+  - id: static-address
+    type: network-interface
+    interface: enp0s1
+    state: up
+    address: 192.168.77.10/24
+  - id: dhcp-subnet-route
+    type: route
+    destination: 10.0.2.0/24
+    dev: enp0s1
+  - id: static-route
+    type: route
+    destination: 198.51.100.0/24
+    via: 192.168.77.1
+    dev: enp0s1
+  - id: netplan-rendered
+    type: file
+    path: /etc/netplan/50-cloud-init.yaml
+    content_contains: 192.168.77.10/24
+  - id: hostname-resolves
+    type: dns
+    name: network-state
+    address: 127.0.1.1
+  - id: outside-name-unresolved
+    type: dns
+    name: example.com
+    resolves: false

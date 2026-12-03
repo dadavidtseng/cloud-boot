@@ -2,11 +2,16 @@ scenario_version: 1
 name: basic-boot
 description: >-
   Boot the official Ubuntu 24.04 (Noble) amd64 cloud image once and prove that cloud-init
-  consumed the NoCloud seed. The guest needs no network access: it writes a marker file from
-  user-data and installs nothing. The checks are that cloud-init finished in the done state,
-  that the marker holds the expected text, and that openssh-server is installed. Every check
-  runs over SSH, so openssh-server is the transport foundation rather than an arbitrary
-  package; if a future image drops or replaces it, the transport assumption has changed.
+  consumed the NoCloud seed and finished a normal first boot. The guest runs isolated from the
+  host and every outside network, so a package mirror or DNS outage can never fail this smoke
+  test: it writes a marker file from user-data and installs nothing. The checks are that
+  cloud-init finished in the done state from the NoCloud datasource, with its first and last
+  boot stages done; that it recorded the seed's instance ID and set the seed's hostname; that
+  the marker holds the expected text; and that the image's default user exists with sudo
+  rights. Every check runs over SSH, so openssh-server is the transport foundation rather than
+  an arbitrary package; if a future image drops or replaces it, the transport assumption has
+  changed.
+network_mode: restricted
 seed:
   instance_id: cloud-boot-basic-001
   local_hostname: basic-boot
@@ -20,11 +25,35 @@ assertions:
   - id: cloud-init-done
     type: cloud-init-status
     expected: done
+  - id: nocloud-datasource
+    type: datasource
+    expected: nocloud
+  - id: init-local-done
+    type: stage
+    stage: init-local
+    expected: done
+  - id: modules-final-done
+    type: stage
+    stage: modules-final
+    expected: done
+  - id: instance-id-recorded
+    type: file
+    path: /var/lib/cloud/data/instance-id
+    content_contains: cloud-boot-basic-001
+  - id: hostname-set
+    type: command
+    script: hostname
+    stdout_contains: basic-boot
   - id: marker-created
     type: file
     path: /var/tmp/boot-marker
     exists: true
     content_contains: boot-ok
+  - id: default-user
+    type: user
+    name: ubuntu
+    shell: /bin/bash
+    groups: [sudo]
   - id: ssh-installed
     type: package-installed
     name: openssh-server

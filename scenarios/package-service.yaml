@@ -1,0 +1,41 @@
+scenario_version: 1
+name: package-service
+description: >-
+  Use cloud-config to turn a fresh Ubuntu 24.04 (Noble) guest into a small web server: refresh
+  the package index, install nginx from the Ubuntu archive, and publish a page written from
+  user-data. This is the scenario that depends on outside networks, so it uses NAT and a longer
+  time limit; a failure here can mean an unreachable package mirror rather than a cloud-init
+  problem, which the cloud-init status and logs tell apart. The checks are that cloud-init
+  finished in the done state, that nginx is installed, that its service is active and enabled
+  to start at boot, and that it serves the page cloud-init wrote.
+network_mode: nat
+timeout_seconds: 900
+seed:
+  instance_id: cloud-boot-package-service-001
+  local_hostname: package-service
+  user_data:
+    inline: |
+      #cloud-config
+      package_update: true
+      packages:
+        - nginx
+      write_files:
+        - path: /var/www/html/index.html
+          content: |
+            served by cloud-boot package-service
+assertions:
+  - id: cloud-init-done
+    type: cloud-init-status
+    expected: done
+  - id: nginx-installed
+    type: package-installed
+    name: nginx
+  - id: nginx-running
+    type: service
+    name: nginx.service
+    active: active
+    enabled: true
+  - id: page-served
+    type: command
+    script: curl --fail --silent --show-error --max-time 10 http://127.0.0.1/
+    stdout_contains: served by cloud-boot package-service

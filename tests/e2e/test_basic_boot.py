@@ -94,9 +94,16 @@ def test_basic_boot_scenario_passes_under_kvm(tmp_path: Path) -> None:
     assertions = report["boots"][0]["assertions"]
     assert [(entry["id"], entry["status"]) for entry in assertions] == [
         ("cloud-init-done", "passed"),
+        ("nocloud-datasource", "passed"),
+        ("init-local-done", "passed"),
+        ("modules-final-done", "passed"),
+        ("instance-id-recorded", "passed"),
+        ("hostname-set", "passed"),
         ("marker-created", "passed"),
+        ("default-user", "passed"),
         ("ssh-installed", "passed"),
     ], evidence
+    assert report["network_mode"] == "restricted", evidence
     # The image must be both checksum-verified and authenticated by Ubuntu's signing key.
     assert report["image"]["checksum_verified"] is True
     assert report["image"]["signature_authenticated"] is True

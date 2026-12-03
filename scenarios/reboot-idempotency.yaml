@@ -1,0 +1,91 @@
+scenario_version: 1
+name: reboot-idempotency
+description: >-
+  Boot the same Ubuntu 24.04 (Noble) guest three times with an unchanged seed and prove that
+  cloud-init tells a first boot from a reboot. The instance ID never changes, so cloud-init
+  must treat every boot after the first as the same instance: per-boot work repeats, and
+  per-instance work happens exactly once. The user-data appends one line to a log from
+  bootcmd, which runs on every boot, and one line each from runcmd and an appending
+  write_files entry, which run once per instance. After each boot the checks count those
+  lines, so a duplicated or missing effect fails the boot it happened in. The disk is kept
+  across the boots on purpose; only the seed media is rebuilt, with identical content.
+network_mode: restricted
+timeout_seconds: 900
+boots:
+  - name: first-boot
+    seed: &seed
+      instance_id: cloud-boot-idempotency-001
+      local_hostname: reboot-idempotency
+      user_data:
+        inline: |
+          #cloud-config
+          bootcmd:
+            - echo boot >> /var/tmp/every-boot.log
+          runcmd:
+            - echo run >> /var/tmp/once-per-instance.log
+          write_files:
+            - path: /var/tmp/write-files.log
+              content: |
+                written
+              append: true
+    assertions:
+      - id: cloud-init-done
+        type: cloud-init-status
+      - id: bootcmd-ran-once
+        type: command
+        script: |
+          lines=$(wc -l < /var/tmp/every-boot.log) || exit 1
+          echo "every-boot lines: $lines"
+          test "$lines" -eq 1
+      - id: runcmd-ran-once
+        type: command
+        script: &runcmd-once |
+          lines=$(wc -l < /var/tmp/once-per-instance.log) || exit 1
+          echo "runcmd lines: $lines"
+          test "$lines" -eq 1
+      - id: write-files-ran-once
+        type: command
+        script: &write-files-once |
+          lines=$(wc -l < /var/tmp/write-files.log) || exit 1
+          echo "write_files lines: $lines"
+          test "$lines" -eq 1
+  - name: second-boot
+    seed: *seed
+    assertions:
+      - id: cloud-init-done
+        type: cloud-init-status
+      - id: bootcmd-ran-again
+        type: command
+        script: |
+          lines=$(wc -l < /var/tmp/every-boot.log) || exit 1
+          echo "every-boot lines: $lines"
+          test "$lines" -eq 2
+      - id: runcmd-not-repeated
+        type: command
+        script: *runcmd-once
+      - id: write-files-not-repeated
+        type: command
+        script: *write-files-once
+  - name: third-boot
+    seed: *seed
+    assertions:
+      - id: cloud-init-done
+        type: cloud-init-status
+      - id: bootcmd-ran-every-boot
+        type: command
+        script: |
+          lines=$(wc -l < /var/tmp/every-boot.log) || exit 1
+          echo "every-boot lines: $lines"
+          test "$lines" -eq 3
+      - id: runcmd-still-once
+        type: command
+        script: *runcmd-once
+      - id: write-files-still-once
+        type: command
+        script: *write-files-once
+      - id: one-instance-cached
+        type: command
+        script: |
+          instances=$(sudo -n ls /var/lib/cloud/instances) || exit 1
+          echo "cached instances: $instances"
+          test "$instances" = cloud-boot-idempotency-001

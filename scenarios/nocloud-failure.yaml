@@ -1,0 +1,104 @@
+scenario_version: 1
+name: nocloud-failure
+description: >-
+  Feed an Ubuntu 24.04 (Noble) guest three kinds of bad NoCloud input, one per boot, and prove
+  what cloud-init does with each. Every boot uses a new instance ID, so each is a first boot of
+  its own instance on the same disk. Unparsable user-data costs the whole user configuration:
+  cloud-init still finds the NoCloud seed but ends degraded, reports the YAML error, and
+  applies nothing. Vendor-data that is not text costs only the vendor configuration: cloud-init
+  ends degraded but still applies the user-data. User-data padded to 4 MiB is still accepted
+  and applied in full. The degraded outcomes are the expected result here, so the checks assert
+  them directly; the run passes only if cloud-init fails in exactly the way described. The
+  report records each fault with the seed-file digests before and after it was applied.
+  Faults that break meta-data are left out, because meta-data also carries the SSH key every
+  check needs.
+network_mode: restricted
+timeout_seconds: 900
+boots:
+  - name: malformed-user-data
+    seed:
+      instance_id: cloud-boot-nocloud-failure-001
+      user_data:
+        inline: |
+          #cloud-config
+          write_files:
+            - path: /var/tmp/malformed-user-data-applied
+              content: applied
+    fault:
+      type: malformed-cloud-config
+      target: user-data
+    assertions:
+      - id: cloud-init-degraded
+        type: command
+        script: cloud-init status --format json
+        exit_code: 2
+        stdout_contains: '"extended_status": "degraded done"'
+      - id: yaml-error-reported
+        type: command
+        script: cloud-init status --format json
+        exit_code: 2
+        stdout_contains: Failed loading yaml blob
+      - id: nocloud-datasource
+        type: datasource
+        expected: nocloud
+      - id: user-data-not-applied
+        type: file
+        path: /var/tmp/malformed-user-data-applied
+        exists: false
+  - name: invalid-vendor-data
+    seed:
+      instance_id: cloud-boot-nocloud-failure-002
+      user_data:
+        inline: |
+          #cloud-config
+          write_files:
+            - path: /var/tmp/user-data-applied
+              content: applied
+      vendor_data:
+        inline: |
+          #cloud-config
+          write_files:
+            - path: /var/tmp/vendor-data-applied
+              content: applied
+    fault:
+      type: invalid-seed-content
+      target: vendor-data
+    assertions:
+      - id: cloud-init-degraded
+        type: command
+        script: cloud-init status --format json
+        exit_code: 2
+        stdout_contains: '"extended_status": "degraded done"'
+      - id: vendor-data-rejected
+        type: command
+        script: cloud-init status --format json
+        exit_code: 2
+        stdout_contains: Unhandled non-multipart
+      - id: user-data-applied
+        type: file
+        path: /var/tmp/user-data-applied
+        content_contains: applied
+      - id: vendor-data-not-applied
+        type: file
+        path: /var/tmp/vendor-data-applied
+        exists: false
+  - name: oversized-user-data
+    seed:
+      instance_id: cloud-boot-nocloud-failure-003
+      user_data:
+        inline: |
+          #cloud-config
+          write_files:
+            - path: /var/tmp/oversized-user-data-applied
+              content: applied
+    fault:
+      type: oversized-input
+      target: user-data
+      size_bytes: 4194304
+    assertions:
+      - id: cloud-init-done
+        type: cloud-init-status
+      - id: oversized-user-data-applied
+        type: file
+        path: /var/tmp/oversized-user-data-applied
+        content_contains: applied
